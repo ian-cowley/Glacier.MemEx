@@ -1,30 +1,31 @@
 # Glacier.MemEx
 
-Episodic memory engine for .NET 10 combining ACT-R power-law temporal decay, Fast Walsh-Hadamard (FWHT) 1-bit + FP32 two-tier vector recall, cached Compressed Sparse Row (CSR) HippoRAG Personalized PageRank, and token-budgeted 0/1 knapsack prompt packing.
+[![NuGet CI](https://github.com/ian-cowley/Glacier.MemEx/actions/workflows/publish-nuget.yml/badge.svg)](https://github.com/ian-cowley/Glacier.MemEx/actions/workflows/publish-nuget.yml)
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)
+![NativeAOT](https://img.shields.io/badge/NativeAOT-Compatible-brightgreen.svg)
 
-## Architecture
+`Glacier.MemEx` is an in-process episodic memory engine for .NET 10 AI agents. It stores interaction traces in memory and selects the highest-value context within a strict token budget by combining temporal decay, binary + FP32 vector recall, entity graph spreading activation, and 0/1 knapsack prompt packing.
 
-`MemExEngine` scores every stored `EpisodicTrace` across four normalized signals:
+---
 
-1. **Temporal Recency (`PowerLawDecayCalculator`)**: ACT-R base-level activation $B_i(t) = \ln \sum_k (t - t_k + \tau)^{-d}$ mapped via sigmoid into $[0, 1]$, accounting for both creation time and retrieval history.
-2. **Two-Tier Vector Recall (`TwoTierVectorFilter` + `Glacier.Vector`)**:
-   - Quantizes embeddings with deterministic randomized Hadamard rotation (`HadamardProjection.RotateAndBinarize`) and SIMD Hamming distance (`DistanceKernels.HammingDistance`) via bounded pooled top-K heaps.
-   - Re-ranks the top `CoarseCandidateLimit` candidates with exact FP32 cosine similarity (`DistanceKernels.DotProduct` with overflow-safe `double` fallback).
-   - Scores valid-dimension traces outside `CoarseCandidateLimit` using Charikar's angular estimator (`HadamardProjection.EstimateCosineFromHamming`) rather than zeroing them out, while leaving unembedded or dimension-mismatched traces at `0.0`.
-3. **Associative Entity Graph (`HippoRagSpreadingActivation` + `Glacier.Graph`)**:
-   - Maintains a version-cached 1-based CSR entity co-occurrence graph (`EntityCsrGraph`) invalidated automatically on entity-bearing `StoreTrace`, `StoreTraceAsync`, `PruneTraces`, and `PruneDecayedTraces` mutations.
-   - Runs contiguous-span `CsrKernels.PersonalizedPageRank` with dangling-node probability mass teleported strictly to the normalized seed distribution $p_0$.
-4. **Base Importance & Composite Packing (`KnapsackPromptPacker` + `BreadcrumbTreeFolder` + `Glacier.Bundle`)**:
-   - Combines weighted signals into $u_i = \exp(A_i(t))$ and solves an `ArrayPool`-backed 0/1 DP knapsack (or density-greedy vs. best-single approximation above `200,000` DP cells).
-   - Uses `ITokenEstimator` (`HeuristicTokenEstimator` by default) and `TokenBudget` to account for formatting overhead and enforce `FormattedContext <= maxTokens` (including adaptive `FoldDeepSubtrees` folding).
+## Install
 
-## Dependencies
+```bash
+dotnet add package Glacier.MemEx
+```
 
-- `Glacier.Graph` — `CsrKernels.PersonalizedPageRank`
-- `Glacier.Vector` — `HadamardProjection`, `DistanceKernels`
-- `Glacier.Bundle` — `ITokenEstimator`, `HeuristicTokenEstimator`, `TokenBudget`
-- `Glacier.Rag` — `IEmbeddingModel`, `OpenAiEmbeddingModel`, `FastHashEmbeddingModel`
-- `Glacier.Inference` — `NpuSidecarDiscovery`, `NpuSidecarEndpoint`, `NpuSidecarRuntime`
+Or build and test from source:
+
+```bash
+git clone https://github.com/ian-cowley/Glacier.MemEx.git
+cd Glacier.MemEx
+dotnet test tests/Glacier.MemEx.Tests/Glacier.MemEx.Tests.csproj -c Release
+```
+
+Pass `-p:UseLocalProjectReferences=false` when building outside a full Glacier workspace checkout.
+
+---
 
 ## Quick Start
 
@@ -37,7 +38,7 @@ using var engine = new MemExEngine(new MemExOptions
     MaxPromptTokens = 512,
     CoarseCandidateLimit = 64,
     FoldDeepSubtrees = true,
-    EnableNpuEmbeddings = false // Falls back cleanly to offline FastHashEmbeddingModel(384)
+    EnableNpuEmbeddings = false // Uses built-in offline FastHashEmbeddingModel(384)
 });
 
 await engine.StoreTraceAsync(new EpisodicTrace
@@ -66,29 +67,43 @@ MemoryQueryResult result = await engine.QueryAsync(
 Console.WriteLine(result.FormattedContext);
 ```
 
-### Sleep Consolidation & Pruning
+Export candidates for offline consolidation or prune stale memories:
 
 ```csharp
 IReadOnlyList<EpisodicTrace> hot = engine.ExportConsolidationCandidates(maxCount: 16, minAccessCount: 1);
 int removedById = engine.PruneTraces(["old-trace-id"]);
-int removedStale = engine.PruneDecayedTraces(minRecencyScore: 0.05);
+int removedDecayed = engine.PruneDecayedTraces(minRecencyScore: 0.05);
 ```
 
-## Building & Testing
+---
 
-Standalone NuGet CI mode (uses published NuGet dependencies, no sibling checkout required):
+## What You Can Do
 
-```bash
-dotnet build Glacier.MemEx/src/Glacier.MemEx/Glacier.MemEx.csproj -c Release -p:UseLocalProjectReferences=false
-dotnet test Glacier.MemEx/tests/Glacier.MemEx.Tests/Glacier.MemEx.Tests.csproj -c Release -p:UseLocalProjectReferences=false
-```
+- **Four-Signal Trace Scoring:** Rank memories using ACT-R power-law decay (`PowerLawDecayCalculator`), two-tier vector recall (`TwoTierVectorFilter`), associative entity spreading activation (`HippoRagSpreadingActivation`), and caller-assigned `BaseImportance`.
+- **Automatic NPU or Offline Embeddings:** Discover local AMD XDNA 2 NPU sidecars (FastFlowLM / Lemonade) via `Glacier.Inference` when `EnableNpuEmbeddings = true`, or operate completely offline with `FastHashEmbeddingModel`.
+- **Token-Budgeted Knapsack Packing:** Pack selected memories and hierarchy headers strictly within `maxTokens` using `KnapsackPromptPacker` and `BreadcrumbTreeFolder`.
+- **Lifecycle Maintenance:** Export frequently accessed traces (`ExportConsolidationCandidates`) and prune explicit IDs (`PruneTraces`) or low-recency entries (`PruneDecayedTraces`).
 
-Local monorepo `ProjectReference` mode:
+---
 
-```bash
-dotnet test Glacier.MemEx/tests/Glacier.MemEx.Tests/Glacier.MemEx.Tests.csproj -c Release
-```
+## Platform & Compatibility
 
-## License
+- **Runtime:** .NET 10 (`net10.0`), Native AOT & trim-analyzer compatible (`IsAotCompatible=true`, `EnableTrimAnalyzer=true`).
+- **Ecosystem Dependencies:** Built on `Glacier.Bundle`, `Glacier.Vector`, `Glacier.Graph`, `Glacier.Rag`, and `Glacier.Inference`.
+- **Cross-Platform:** Tested on Windows and Linux x64 in GitHub Actions CI.
 
-MIT
+---
+
+## Documentation
+
+- [User Manual](docs/manual.md) — `MemExEngine`, `MemExOptions`, `EpisodicTrace`, NPU discovery, and pruning APIs
+- [Architecture](docs/architecture.md) — ACT-R temporal decay, FWHT 1-bit + FP32 recall, cached CSR PPR, and knapsack packing
+- [Changelog](CHANGELOG.md) — Version history
+
+---
+
+## License & Credits
+
+Licensed under the MIT License.
+
+Developed by Ian Cowley, Antigravity (Google DeepMind) and Claude.
