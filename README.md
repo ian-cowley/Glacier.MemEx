@@ -86,6 +86,50 @@ int removedDecayed = engine.PruneDecayedTraces(minRecencyScore: 0.05);
 
 ---
 
+## Glacier.MemEx.Gateway
+
+`src/Glacier.MemEx.Gateway` is a standalone .NET 10 OpenAI-compatible HTTP proxy that drops in front of any local inference server (such as [`Glacier.Strix`](https://github.com/ian-cowley/Glacier.Strix) `strix-serve` or `llama-server`) to add persistent episodic memory and idle Sleep Consolidation ("dreaming") without client-side changes.
+
+### How It Preserves Prefix Caching
+
+Mutating the system prompt between turns invalidates KV/SSM prefix caches and forces multi-second re-prefills. The gateway avoids this by keying each conversation on `SHA256(system_text + "\0" + first_user_text)` inside a 64-session LRU cache. On Turn 1, it queries `MemExEngine` once (within `--max-recall-tokens`, default `350`) and freezes the exact `[Glacier MemEx Recalled Context]` block for that session. Turns 2 through N re-inject that byte-identical block into the first `system`/`developer` message (or prepend it to the first `user` message if no system message exists), handling both string and array-of-parts OpenAI content formats. Streaming SSE responses pass through chunk-by-chunk with `TCP_NODELAY` and disabled response buffering while a non-blocking tee extracts assistant text, tool calls, and upstream `timings` for capture.
+
+### Domain Filtering, Utility Gating, and Sleep Consolidation
+
+Raw turns are appended to `memex_store.jsonl` after each completed response. When no user request is active for `--dream-idle-sec` (default `300s`) and at least two unconsolidated traces exist, a background `PeriodicTimer` calls `MemExEngine.ExportConsolidationCandidates`, sends the batch to the upstream LLM to distill deduplicated engineering rules and lessons, stores the resulting `Dream` memories (importance `3.5–4.5`), and prunes the consolidated raw traces from volatile memory via `PruneTraces`.
+
+Unconstrained memory injection leaks irrelevant background facts across projects. Turn-1 recall therefore applies two filters after `MemExEngine` ranking:
+
+- **Domain relevance gate:** A candidate memory enters the prompt only if it shares at least one non-generic domain entity (such as `C#`, `.NET`, IP/host identifiers, or project/tool names) or at least two non-stopword terms with cosine similarity `>= 0.05` against the Turn-1 prompt—unless explicitly tagged with `"GlobalPreference"` in `Breadcrumbs`.
+- **Utility gate:** Per-session telemetry (`memex_telemetry.jsonl`) tracks `times_injected`, `entity_followthrough_hits`, tool error rates, and prefix cache hit rates. Any memory injected `>= 2` times with `0` follow-through hits (`utility_score < 0.25`) is suppressed from automatic Turn-1 recall and decayed during subsequent idle sleep cycles.
+
+### Run the Gateway
+
+```bash
+dotnet run --project src/Glacier.MemEx.Gateway/Glacier.MemEx.Gateway.csproj -c Release -- \
+  --host 0.0.0.0 --port 8085 \
+  --upstream http://127.0.0.1:8086 \
+  --store ./memex_store.jsonl \
+  --dream-idle-sec 300
+```
+
+| Endpoint | Purpose |
+| :--- | :--- |
+| `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` | Transparent OpenAI proxy (SSE + JSON, up to 32 MB request body) |
+| `GET /memex/status` | Raw, consolidated, and dream counts; active cached sessions; idle time |
+| `GET /memex/memories` | List stored raw traces and consolidated dream memories |
+| `DELETE /memex/memories/{id}` | Remove a memory by full ID or unique prefix (`>= 6` chars) |
+| `GET /memex/metrics` | `with_recall` vs `without_recall` cohorts, dream compression ratio, top/low-utility memories |
+| `GET /memex/recall-preview?q=...` | Dry-run Turn-1 recall and domain/utility filtering without calling the LLM |
+| `POST /memex/remember` | Store an explicit memory (`content`, `entities`, `breadcrumbs`, `importance`) |
+| `POST /memex/dream` | Trigger a Sleep Consolidation cycle immediately |
+
+### Measured Impact (OpenCode + Glacier.Strix)
+
+In multi-turn C# coding runs with OpenCode routed through `Glacier.MemEx.Gateway` into [`Glacier.Strix`](https://github.com/ian-cowley/Glacier.Strix) (`Qwen4-35B-A3B` on AMD Strix Point), frozen Turn-1 recall preserved **`98.88%` prefix cache hits** (`~200 ms` TTFT on cached turns). On the `ConsoleApp06` benchmark run after domain and utility gating, total end-to-end wall time dropped to **`197.7s` (`3m 17s`)** with **`28/28` follow-through hits**, tool errors fell from **`3` to `1`**, and cross-domain server memories stayed out of C# application prompts.
+
+---
+
 ## Platform & Compatibility
 
 - **Runtime:** .NET 10 (`net10.0`), Native AOT & trim-analyzer compatible (`IsAotCompatible=true`, `EnableTrimAnalyzer=true`).

@@ -8,6 +8,7 @@ BenchmarkDotNet.Artifacts/
 *.suo
 *.log
 *.tmp
+*.jsonl
 appsettings*.json
 !appsettings.template.json
 *.env*

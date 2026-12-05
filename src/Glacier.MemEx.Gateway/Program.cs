@@ -1,0 +1,732 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using Glacier.MemEx.Gateway;
+using Microsoft.AspNetCore.Http.Features;
+
+// Parse CLI arguments cleanly before building WebApplication
+string listenHost = "0.0.0.0";
+int listenPort = 8085;
+string upstreamUrl = "http://127.0.0.1:8086";
+string storePath = "./memex_store.jsonl";
+int dreamIdleSec = 300;
+int maxRecallTokens = 350;
+string? embeddingEndpoint = null;
+
+for (int i = 0; i < args.Length; i++)
+{
+    string a = args[i];
+    if (a == "--host" && i + 1 < args.Length) listenHost = args[++i];
+    else if (a == "--port" && i + 1 < args.Length && int.TryParse(args[++i], out int p)) listenPort = p;
+    else if (a == "--upstream" && i + 1 < args.Length) upstreamUrl = args[++i].TrimEnd('/');
+    else if (a == "--store" && i + 1 < args.Length) storePath = args[++i];
+    else if (a == "--dream-idle-sec" && i + 1 < args.Length && int.TryParse(args[++i], out int d)) dreamIdleSec = d;
+    else if (a == "--max-recall-tokens" && i + 1 < args.Length && int.TryParse(args[++i], out int m)) maxRecallTokens = m;
+    else if (a == "--embedding-endpoint" && i + 1 < args.Length) embeddingEndpoint = args[++i];
+    else if (a is "-h" or "--help")
+    {
+        Console.WriteLine("Glacier.MemEx.Gateway — Transparent Memory & Idle Sleep Consolidation Gateway");
+        Console.WriteLine("  --host <ip>                  Bind address (default: 0.0.0.0)");
+        Console.WriteLine("  --port <port>                Listen port (default: 8085)");
+        Console.WriteLine("  --upstream <url>             Upstream OpenAI/strix-serve URL (default: http://127.0.0.1:8086)");
+        Console.WriteLine("  --store <path>               JSONL persistence file (default: ./memex_store.jsonl)");
+        Console.WriteLine("  --dream-idle-sec <sec>       Idle seconds before Sleep Consolidation runs (default: 300)");
+        Console.WriteLine("  --max-recall-tokens <N>      Max Turn-1 frozen recall token budget (default: 350)");
+        Console.WriteLine("  --embedding-endpoint <url>   Optional NPU/OpenAI embedding endpoint (default: built-in FastHash 384d)");
+        return;
+    }
+}
+
+var jsonResponseOpts = new JsonSerializerOptions
+{
+    Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    WriteIndented = false,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+};
+
+// Low-latency TCP_NODELAY upstream HTTP client
+var socketsHandler = new SocketsHttpHandler
+{
+    PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+    PooledConnectionIdleTimeout = TimeSpan.FromMinutes(5),
+    MaxConnectionsPerServer = 32,
+    AutomaticDecompression = DecompressionMethods.None,
+    ConnectCallback = async (ctx, ct) =>
+    {
+        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            await socket.ConnectAsync(ctx.DnsEndPoint, ct).ConfigureAwait(false);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+};
+
+var upstreamClient = new HttpClient(socketsHandler)
+{
+    Timeout = Timeout.InfiniteTimeSpan
+};
+
+var builder = WebApplication.CreateBuilder(Array.Empty<string>());
+builder.Logging.ClearProviders();
+
+builder.WebHost.ConfigureKestrel(kestrel =>
+{
+    kestrel.Limits.MaxRequestBodySize = 32L * 1024L * 1024L; // 32 MB
+    kestrel.Limits.MinResponseDataRate = null;
+    kestrel.Limits.MinRequestBodyDataRate = null;
+
+    if (listenHost == "0.0.0.0" || listenHost == "*")
+    {
+        kestrel.ListenAnyIP(listenPort);
+    }
+    else if (IPAddress.TryParse(listenHost, out IPAddress? ip))
+    {
+        kestrel.Listen(ip, listenPort);
+    }
+    else
+    {
+        kestrel.ListenAnyIP(listenPort);
+    }
+});
+
+var memExStore = new MemExStore(storePath, maxRecallTokens, embeddingEndpoint);
+var memExMetrics = new MemExMetrics(storePath, memExStore);
+var sessionCache = new SessionMemoryCache(capacity: 64);
+var dreamConsolidator = new DreamConsolidator(memExStore, memExMetrics, upstreamClient, upstreamUrl, dreamIdleSec);
+
+builder.Services.AddSingleton(memExStore);
+builder.Services.AddSingleton(memExMetrics);
+builder.Services.AddSingleton(sessionCache);
+builder.Services.AddSingleton(dreamConsolidator);
+builder.Services.AddSingleton<IHostedService>(dreamConsolidator);
+
+var app = builder.Build();
+long reqCounter = 0;
+
+// Uniform CORS middleware
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+    context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
+    context.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With";
+    if (HttpMethods.IsOptions(context.Request.Method))
+    {
+        context.Response.StatusCode = StatusCodes.Status204NoContent;
+        return;
+    }
+    await next(context).ConfigureAwait(false);
+});
+
+// ============================================================================
+// Transparent Upstream Proxied Endpoints (/health, /v1/models, /v1/chat/completions)
+// ============================================================================
+app.MapGet("/health", async (HttpContext ctx) =>
+{
+    await ProxySimpleGetAsync(ctx, upstreamClient, upstreamUrl + "/health").ConfigureAwait(false);
+});
+
+app.MapGet("/v1/models", async (HttpContext ctx) =>
+{
+    await ProxySimpleGetAsync(ctx, upstreamClient, upstreamUrl + "/v1/models").ConfigureAwait(false);
+});
+
+Func<string, CancellationToken, Task<RecallPayload>> turn1RecallFactory =
+    (firstUser, ct) => memExStore.RecallForTurn1Async(
+        firstUser,
+        maxRecallTokens,
+        memExMetrics.GetSuppressedLowUtilityMemoryIds(),
+        ct);
+
+app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
+{
+    long reqId = Interlocked.Increment(ref reqCounter);
+    var sw = Stopwatch.StartNew();
+    dreamConsolidator.BeginUserRequest();
+
+    try
+    {
+        // 1. Read incoming OpenAI JSON body (up to 32 MB)
+        byte[] rawBody;
+        using (var ms = new MemoryStream())
+        {
+            await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted).ConfigureAwait(false);
+            rawBody = ms.ToArray();
+        }
+
+        ExtractedSessionInfo? sessionInfo = null;
+        FrozenRecallResult? recallResult = null;
+        bool isStreamingRequest = false;
+        byte[] forwardBody = rawBody;
+
+        try
+        {
+            JsonNode? parsed = JsonNode.Parse(rawBody);
+            if (parsed is JsonObject root)
+            {
+                if (root["stream"] is JsonValue sv && sv.TryGetValue<bool>(out bool streamFlag))
+                {
+                    isStreamingRequest = streamFlag;
+                }
+
+                if (root["messages"] is JsonArray messages && messages.Count > 0)
+                {
+                    sessionInfo = SessionMemoryCache.ExtractSessionInfo(messages);
+                    recallResult = await sessionCache.GetOrFreezeRecallAsync(
+                        sessionInfo.SessionKey,
+                        sessionInfo.FirstUserText,
+                        turn1RecallFactory,
+                        ctx.RequestAborted).ConfigureAwait(false);
+
+                    if (!string.IsNullOrWhiteSpace(recallResult.FrozenContext))
+                    {
+                        if (SessionMemoryCache.InjectFrozenMemory(messages, recallResult.FrozenContext))
+                        {
+                            forwardBody = Encoding.UTF8.GetBytes(root.ToJsonString(jsonResponseOpts));
+                        }
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Forward malformed JSON untouched so upstream reports standard OpenAI error
+        }
+
+        // 2. Forward to upstream strix-serve with zero buffering
+        using var upReq = new HttpRequestMessage(HttpMethod.Post, upstreamUrl + "/v1/chat/completions")
+        {
+            Content = new ByteArrayContent(forwardBody)
+        };
+        upReq.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json")
+        {
+            CharSet = "utf-8"
+        };
+        if (ctx.Request.Headers.TryGetValue("Authorization", out var authVal) && !string.IsNullOrWhiteSpace(authVal))
+        {
+            upReq.Headers.TryAddWithoutValidation("Authorization", authVal.ToString());
+        }
+
+        using HttpResponseMessage upResp = await upstreamClient.SendAsync(
+            upReq,
+            HttpCompletionOption.ResponseHeadersRead,
+            ctx.RequestAborted).ConfigureAwait(false);
+
+        ctx.Response.StatusCode = (int)upResp.StatusCode;
+        string contentType = upResp.Content.Headers.ContentType?.ToString()
+            ?? (isStreamingRequest ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8");
+        ctx.Response.ContentType = contentType;
+
+        bool isSse = contentType.Contains("text/event-stream", StringComparison.OrdinalIgnoreCase) || isStreamingRequest;
+        if (isSse)
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-cache";
+            ctx.Response.Headers["X-Accel-Buffering"] = "no";
+            ctx.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+        }
+
+        string assistantText = string.Empty;
+        string toolArgsText = string.Empty;
+        List<string> toolNames = [];
+        UpstreamTimingsInfo? upstreamTimings = null;
+
+        if (isSse)
+        {
+            var tee = new SseResponseTee();
+            await using Stream upStream = await upResp.Content.ReadAsStreamAsync(ctx.RequestAborted).ConfigureAwait(false);
+            byte[] buffer = new byte[4096];
+            int bytesRead;
+            while ((bytesRead = await upStream.ReadAsync(buffer, ctx.RequestAborted).ConfigureAwait(false)) > 0)
+            {
+                await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, bytesRead), ctx.RequestAborted).ConfigureAwait(false);
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
+                tee.Feed(buffer.AsSpan(0, bytesRead));
+            }
+            tee.FlushPending();
+            assistantText = tee.GetAssistantText();
+            toolNames = tee.GetToolNames();
+            toolArgsText = tee.GetToolArgsText();
+            upstreamTimings = tee.GetTimings();
+        }
+        else
+        {
+            byte[] respBytes = await upResp.Content.ReadAsByteArrayAsync(ctx.RequestAborted).ConfigureAwait(false);
+            await ctx.Response.Body.WriteAsync(respBytes, ctx.RequestAborted).ConfigureAwait(false);
+            await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
+            ExtractNonStreamingAssistant(respBytes, out assistantText, out toolNames, out toolArgsText, out upstreamTimings);
+        }
+
+        // 3. Automatically capture high-signal episodic trace + usefulness telemetry after successful turn
+        bool captured = false;
+        if (upResp.IsSuccessStatusCode && sessionInfo != null)
+        {
+            try
+            {
+                memExMetrics.RecordTurn(
+                    session: sessionInfo,
+                    recall: recallResult?.Payload ?? RecallPayload.Empty,
+                    assistantText: assistantText,
+                    toolNames: toolNames,
+                    toolArgsText: toolArgsText,
+                    recentToolOutputs: sessionInfo.RecentToolOutputs,
+                    timings: upstreamTimings);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[memex-gw] Metrics warning: {ex.Message}");
+            }
+
+            try
+            {
+                var turnData = new TurnCaptureData(
+                    SessionId: sessionInfo.SessionKey,
+                    TurnCount: sessionInfo.TurnCount,
+                    UserText: sessionInfo.LatestUserText,
+                    AssistantText: assistantText,
+                    ToolNames: toolNames,
+                    RecentToolSummary: sessionInfo.RecentToolSummary);
+
+                StoredMemoryRecord? rec = await memExStore.CaptureTurnAsync(turnData, CancellationToken.None).ConfigureAwait(false);
+                captured = rec != null;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[memex-gw] Trace capture warning: {ex.Message}");
+            }
+        }
+
+        sw.Stop();
+        string sessShort = sessionInfo != null && sessionInfo.SessionKey.Length >= 8 ? sessionInfo.SessionKey[..8] : "none";
+        string recallTag = recallResult == null ? "none"
+            : string.IsNullOrEmpty(recallResult.FrozenContext) ? (recallResult.CacheHit ? "hit-empty" : "miss-empty")
+            : (recallResult.CacheHit ? $"hit({recallResult.FrozenContext.Length}c)" : $"miss({recallResult.FrozenContext.Length}c)");
+
+        Console.WriteLine(
+            $"[memex-gw] req#{reqId} sess={sessShort} turn={sessionInfo?.TurnCount ?? 0} " +
+            $"recall={recallTag} stream={(isSse ? 1 : 0)} status={(int)upResp.StatusCode} " +
+            $"dur={sw.ElapsedMilliseconds}ms captured={(captured ? 1 : 0)}");
+        Console.Out.Flush();
+    }
+    catch (HttpRequestException ex)
+    {
+        Console.WriteLine($"[memex-gw] req#{reqId} upstream HTTP error: {ex.Message}");
+        Console.Out.Flush();
+        if (!ctx.Response.HasStarted)
+        {
+            ctx.Response.StatusCode = StatusCodes.Status502BadGateway;
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.WriteAsync(
+                JsonSerializer.Serialize(new { error = new { message = $"Upstream strix-serve unreachable: {ex.Message}", type = "bad_gateway" } }, jsonResponseOpts))
+                .ConfigureAwait(false);
+        }
+    }
+    catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+    {
+        Console.WriteLine($"[memex-gw] req#{reqId} client disconnected.");
+        Console.Out.Flush();
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[memex-gw] req#{reqId} unexpected error: {ex}");
+        Console.Out.Flush();
+        if (!ctx.Response.HasStarted)
+        {
+            ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.WriteAsync(
+                JsonSerializer.Serialize(new { error = new { message = ex.Message, type = "gateway_error" } }, jsonResponseOpts))
+                .ConfigureAwait(false);
+        }
+    }
+    finally
+    {
+        dreamConsolidator.EndUserRequest();
+    }
+});
+
+// ============================================================================
+// Glacier.MemEx Inspection & Control Endpoints
+// ============================================================================
+app.MapGet("/memex/status", () =>
+{
+    MemExStoreCounts counts = memExStore.GetCounts();
+    return Results.Json(new
+    {
+        status = "ok",
+        upstream = upstreamUrl,
+        store_path = memExStore.StorePath,
+        active_in_engine = counts.ActiveInEngine,
+        raw_traces_total = counts.RawTotal,
+        raw_traces_unconsolidated = counts.RawUnconsolidated,
+        raw_traces_consolidated = counts.RawConsolidated,
+        dream_memories = counts.DreamTotal,
+        active_cached_sessions = sessionCache.ActiveSessionCount,
+        max_recall_tokens = maxRecallTokens,
+        dream_idle_sec = dreamIdleSec,
+        idle_seconds = Math.Round(dreamConsolidator.IdleSeconds, 1),
+        active_user_requests = dreamConsolidator.ActiveUserRequests,
+        is_dreaming = dreamConsolidator.IsDreaming,
+        total_dream_cycles = dreamConsolidator.TotalDreamCycles,
+        total_dreams_created = dreamConsolidator.TotalDreamsCreated,
+        last_user_activity_utc = dreamConsolidator.LastUserActivityUtc.ToString("O", CultureInfo.InvariantCulture),
+        last_dream_utc = dreamConsolidator.LastDreamUtc?.ToString("O", CultureInfo.InvariantCulture)
+    }, jsonResponseOpts);
+});
+
+app.MapGet("/memex/memories", () =>
+{
+    IReadOnlyList<StoredMemoryRecord> all = memExStore.GetAllRecordsSnapshot();
+    MemExStoreCounts counts = memExStore.GetCounts();
+    return Results.Json(new
+    {
+        total = all.Count,
+        dream_count = counts.DreamTotal,
+        raw_unconsolidated = counts.RawUnconsolidated,
+        raw_consolidated = counts.RawConsolidated,
+        memories = all
+    }, jsonResponseOpts);
+});
+
+app.MapGet("/memex/metrics", () =>
+{
+    return Results.Json(memExMetrics.BuildMetricsSnapshot(), jsonResponseOpts);
+});
+
+app.MapGet("/memex/recall-preview", async (HttpContext ctx) =>
+{
+    string q = ctx.Request.Query["q"].ToString();
+    if (string.IsNullOrWhiteSpace(q))
+    {
+        return Results.BadRequest(new { error = "Missing required query parameter 'q'." });
+    }
+
+    int? budget = int.TryParse(ctx.Request.Query["max_tokens"].ToString(), out int parsedMax) && parsedMax > 0
+        ? parsedMax
+        : maxRecallTokens;
+
+    RecallPreviewResult preview = await memExStore.RecallWithDetailsAsync(
+        queryText: q,
+        maxTokens: budget,
+        suppressedLowUtilityIds: memExMetrics.GetSuppressedLowUtilityMemoryIds(),
+        cancellationToken: ctx.RequestAborted).ConfigureAwait(false);
+
+    return Results.Json(new
+    {
+        query = preview.Query,
+        extracted_entities = preview.QueryEntities,
+        extracted_keywords = preview.QueryKeywords,
+        suppressed_low_utility_count = preview.SuppressedLowUtilityIds.Count,
+        suppressed_low_utility_ids = preview.SuppressedLowUtilityIds,
+        recalled_count = preview.Matches.Count,
+        recalled_tokens = preview.Payload.RecalledTokens,
+        recalled_memories = preview.Matches.Select(m => new
+        {
+            id = m.Id,
+            kind = m.Kind,
+            base_importance = m.BaseImportance,
+            matched_entities = m.MatchedEntities,
+            matched_keywords = m.MatchedKeywords,
+            is_global_preference = m.IsGlobalPreference,
+            cosine = m.CosineSimilarity,
+            content = m.Content
+        }).ToList(),
+        formatted_context = preview.Payload.FormattedContext
+    }, jsonResponseOpts);
+});
+
+app.MapDelete("/memex/memories/{id}", (string id) =>
+{
+    if (!memExStore.DeleteMemory(id, out StoredMemoryRecord? removed, out string err))
+    {
+        return Results.NotFound(new { error = err });
+    }
+
+    Console.WriteLine($"[memex-gw] Deleted memory id={removed!.Id[..8]} kind={removed.Kind}");
+    Console.Out.Flush();
+
+    return Results.Json(new
+    {
+        status = "deleted",
+        id = removed.Id,
+        kind = removed.Kind,
+        content = removed.Content
+    }, jsonResponseOpts);
+});
+
+app.MapPost("/memex/remember", async (HttpContext ctx) =>
+{
+    try
+    {
+        RememberRequest? req = await JsonSerializer.DeserializeAsync<RememberRequest>(ctx.Request.Body, jsonResponseOpts, ctx.RequestAborted).ConfigureAwait(false);
+        if (req == null || string.IsNullOrWhiteSpace(req.Content))
+        {
+            return Results.BadRequest(new { error = "Missing non-empty 'content' field." });
+        }
+
+        StoredMemoryRecord stored = await memExStore.RememberAsync(
+            content: req.Content,
+            entities: req.Entities,
+            breadcrumbs: req.Breadcrumbs,
+            importance: req.Importance ?? 3.5f,
+            kind: req.Kind ?? "raw",
+            cancellationToken: ctx.RequestAborted).ConfigureAwait(false);
+
+        Console.WriteLine($"[memex-gw] Remembered manual memory id={stored.Id[..8]} imp={stored.BaseImportance:F1} len={stored.Content.Length}");
+        Console.Out.Flush();
+
+        return Results.Json(new { status = "stored", memory = stored }, jsonResponseOpts);
+    }
+    catch (JsonException ex)
+    {
+        return Results.BadRequest(new { error = $"Invalid JSON: {ex.Message}" });
+    }
+});
+
+app.MapPost("/memex/dream", async (HttpContext ctx) =>
+{
+    DreamCycleResult res = await dreamConsolidator.RunDreamCycleAsync(manualTrigger: true, ctx.RequestAborted).ConfigureAwait(false);
+    return Results.Json(new
+    {
+        ran = res.Ran,
+        reason = res.Reason,
+        source_traces_consolidated = res.SourceTracesConsolidated,
+        dreams_created = res.DreamsCreated,
+        duration_ms = res.DurationMs,
+        created_dreams = res.CreatedDreams
+    }, jsonResponseOpts);
+});
+
+Console.WriteLine(
+    $"[memex-gw] Listening on http://{listenHost}:{listenPort} -> upstream {upstreamUrl} " +
+    $"(Store={memExStore.StorePath}, ActiveMem={memExStore.Engine.Count}, RecallBudget={maxRecallTokens}t, DreamIdle={dreamIdleSec}s)");
+Console.Out.Flush();
+
+app.Run();
+
+// ============================================================================
+// Local Helpers
+// ============================================================================
+static async Task ProxySimpleGetAsync(HttpContext ctx, HttpClient upstream, string targetUrl)
+{
+    try
+    {
+        using HttpResponseMessage resp = await upstream.GetAsync(targetUrl, ctx.RequestAborted).ConfigureAwait(false);
+        ctx.Response.StatusCode = (int)resp.StatusCode;
+        ctx.Response.ContentType = resp.Content.Headers.ContentType?.ToString() ?? "application/json; charset=utf-8";
+        byte[] body = await resp.Content.ReadAsByteArrayAsync(ctx.RequestAborted).ConfigureAwait(false);
+        await ctx.Response.Body.WriteAsync(body, ctx.RequestAborted).ConfigureAwait(false);
+    }
+    catch (HttpRequestException ex)
+    {
+        ctx.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        ctx.Response.ContentType = "application/json";
+        await ctx.Response.WriteAsync($"{{\"status\":\"upstream_unavailable\",\"error\":{JsonSerializer.Serialize(ex.Message)}}}")
+            .ConfigureAwait(false);
+    }
+}
+
+static void ExtractNonStreamingAssistant(
+    byte[] respBytes,
+    out string assistantText,
+    out List<string> toolNames,
+    out string toolArgsText,
+    out UpstreamTimingsInfo? timings)
+{
+    assistantText = string.Empty;
+    toolNames = [];
+    toolArgsText = string.Empty;
+    timings = null;
+    try
+    {
+        JsonNode? root = JsonNode.Parse(respBytes);
+        if (root == null) return;
+
+        timings = SseResponseTee.TryExtractTimings(root);
+
+        JsonNode? msg = (root["choices"] is JsonArray choices && choices.Count > 0)
+            ? choices[0]?["message"]
+            : null;
+        if (msg == null) return;
+
+        assistantText = msg["content"]?.GetValue<string>() ?? string.Empty;
+        if (msg["tool_calls"] is JsonArray tcs)
+        {
+            var argsSb = new StringBuilder();
+            foreach (JsonNode? tc in tcs)
+            {
+                string? fn = tc?["function"]?["name"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(fn)) toolNames.Add(fn);
+                string? fnArgs = tc?["function"]?["arguments"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(fnArgs) && argsSb.Length < 1024)
+                {
+                    if (argsSb.Length > 0) argsSb.Append(' ');
+                    argsSb.Append(fnArgs);
+                }
+            }
+            toolArgsText = argsSb.ToString();
+        }
+    }
+    catch (JsonException)
+    {
+    }
+}
+
+sealed class RememberRequest
+{
+    [JsonPropertyName("content")]
+    public string? Content { get; set; }
+
+    [JsonPropertyName("entities")]
+    public List<string>? Entities { get; set; }
+
+    [JsonPropertyName("breadcrumbs")]
+    public List<string>? Breadcrumbs { get; set; }
+
+    [JsonPropertyName("importance")]
+    public float? Importance { get; set; }
+
+    [JsonPropertyName("kind")]
+    public string? Kind { get; set; }
+}
+
+sealed class SseResponseTee
+{
+    private readonly StringBuilder _lineBuf = new(512);
+    private readonly StringBuilder _assistantContent = new(1024);
+    private readonly StringBuilder _toolArgs = new(512);
+    private readonly List<string> _toolNames = [];
+    private readonly Decoder _utf8Decoder = Encoding.UTF8.GetDecoder();
+    private readonly char[] _charBuf = new char[8192];
+    private UpstreamTimingsInfo? _timings;
+
+    public void Feed(ReadOnlySpan<byte> chunk)
+    {
+        int chars = _utf8Decoder.GetChars(chunk, _charBuf, flush: false);
+        for (int i = 0; i < chars; i++)
+        {
+            char c = _charBuf[i];
+            if (c == '\n')
+            {
+                ProcessLine(_lineBuf.ToString());
+                _lineBuf.Clear();
+            }
+            else if (c != '\r')
+            {
+                _lineBuf.Append(c);
+            }
+        }
+    }
+
+    public void FlushPending()
+    {
+        if (_lineBuf.Length > 0)
+        {
+            ProcessLine(_lineBuf.ToString());
+            _lineBuf.Clear();
+        }
+    }
+
+    public string GetAssistantText() => _assistantContent.ToString();
+
+    public List<string> GetToolNames() => _toolNames;
+
+    public string GetToolArgsText() => _toolArgs.ToString();
+
+    public UpstreamTimingsInfo? GetTimings() => _timings;
+
+    public static UpstreamTimingsInfo? TryExtractTimings(JsonNode root)
+    {
+        JsonNode? timingsNode = root["timings"];
+        JsonNode? usageNode = root["usage"];
+        if (timingsNode == null && usageNode == null) return null;
+
+        int cacheN = 0;
+        int promptTotal = 0;
+        double? tg = null;
+
+        if (timingsNode?["cache_n"] is JsonValue cn && cn.TryGetValue<int>(out int cVal))
+        {
+            cacheN = cVal;
+        }
+        else if (usageNode?["prompt_tokens_details"]?["cached_tokens"] is JsonValue ct && ct.TryGetValue<int>(out int ctVal))
+        {
+            cacheN = ctVal;
+        }
+
+        if (usageNode?["prompt_tokens"] is JsonValue pt && pt.TryGetValue<int>(out int ptVal))
+        {
+            promptTotal = ptVal;
+        }
+        else if (timingsNode?["prompt_n"] is JsonValue pn && pn.TryGetValue<int>(out int pnVal))
+        {
+            promptTotal = pnVal + cacheN;
+        }
+
+        if (timingsNode?["predicted_per_second"] is JsonValue pps && pps.TryGetValue<double>(out double ppsVal))
+        {
+            tg = ppsVal;
+        }
+
+        if (promptTotal == 0 && tg == null) return null;
+        return new UpstreamTimingsInfo(promptTotal, cacheN, tg);
+    }
+
+    private void ProcessLine(string line)
+    {
+        if (!line.StartsWith("data:", StringComparison.Ordinal)) return;
+        string payload = line[5..].Trim();
+        if (payload.Length == 0 || payload == "[DONE]") return;
+
+        try
+        {
+            JsonNode? root = JsonNode.Parse(payload);
+            if (root == null) return;
+
+            UpstreamTimingsInfo? t = TryExtractTimings(root);
+            if (t != null) _timings = t;
+
+            if (root["choices"] is not JsonArray choices || choices.Count == 0) return;
+            JsonNode? delta = choices[0]?["delta"];
+            if (delta == null) return;
+
+            if (delta["content"] is JsonValue cv && cv.TryGetValue<string>(out string? piece))
+            {
+                if (_assistantContent.Length < 4096)
+                {
+                    _assistantContent.Append(piece);
+                }
+            }
+
+            if (delta["tool_calls"] is JsonArray tcs)
+            {
+                foreach (JsonNode? tc in tcs)
+                {
+                    string? fn = tc?["function"]?["name"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(fn) && !_toolNames.Contains(fn, StringComparer.OrdinalIgnoreCase))
+                    {
+                        _toolNames.Add(fn);
+                    }
+                    string? argsChunk = tc?["function"]?["arguments"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(argsChunk) && _toolArgs.Length < 1024)
+                    {
+                        _toolArgs.Append(argsChunk);
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+        }
+    }
+}
