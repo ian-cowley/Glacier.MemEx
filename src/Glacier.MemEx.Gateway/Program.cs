@@ -7,6 +7,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using Glacier.MemEx;
 using Glacier.MemEx.Gateway;
 using Microsoft.AspNetCore.Http.Features;
 
@@ -559,14 +560,18 @@ static void ExtractNonStreamingAssistant(
             : null;
         if (msg == null) return;
 
-        assistantText = msg["content"]?.GetValue<string>() ?? string.Empty;
+        string rawContent = msg["content"]?.GetValue<string>() ?? string.Empty;
+        var argsSb = new StringBuilder();
+        StreamingToolCallSanitizer.ExtractXmlToolCalls(rawContent, toolNames, argsSb);
+        assistantText = StreamingToolCallSanitizer.StripReasoningAndToolCallXml(rawContent);
+
         if (msg["tool_calls"] is JsonArray tcs)
         {
-            var argsSb = new StringBuilder();
             foreach (JsonNode? tc in tcs)
             {
                 string? fn = tc?["function"]?["name"]?.GetValue<string>();
-                if (!string.IsNullOrWhiteSpace(fn)) toolNames.Add(fn);
+                if (!string.IsNullOrWhiteSpace(fn) && !toolNames.Contains(fn, StringComparer.OrdinalIgnoreCase))
+                    toolNames.Add(fn);
                 string? fnArgs = tc?["function"]?["arguments"]?.GetValue<string>();
                 if (!string.IsNullOrWhiteSpace(fnArgs) && argsSb.Length < 1024)
                 {
@@ -574,8 +579,8 @@ static void ExtractNonStreamingAssistant(
                     argsSb.Append(fnArgs);
                 }
             }
-            toolArgsText = argsSb.ToString();
         }
+        toolArgsText = argsSb.ToString();
     }
     catch (JsonException)
     {
@@ -602,20 +607,55 @@ sealed class RememberRequest
 
 sealed class SseResponseTee
 {
+    private const string OpenToolCallTag = "<tool_call>";
+    private const string CloseToolCallTag = "</tool_call>";
+
     private readonly StringBuilder _lineBuf = new(512);
     private readonly StringBuilder _assistantContent = new(1024);
     private readonly StringBuilder _toolArgs = new(512);
     private readonly List<string> _toolNames = [];
     private readonly Decoder _utf8Decoder = Encoding.UTF8.GetDecoder();
     private readonly char[] _charBuf = new char[8192];
+    private string _holdBuf = string.Empty;
+    private readonly StringBuilder _xmlToolBuf = new(512);
+    private bool _inToolCall;
     private UpstreamTimingsInfo? _timings;
 
     public void Feed(ReadOnlySpan<byte> chunk)
     {
         int chars = _utf8Decoder.GetChars(chunk, _charBuf, flush: false);
-        for (int i = 0; i < chars; i++)
+        ConsumeChars(_charBuf.AsSpan(0, chars));
+    }
+
+    public void FlushPending()
+    {
+        int tailChars = _utf8Decoder.GetChars(ReadOnlySpan<byte>.Empty, _charBuf, flush: true);
+        if (tailChars > 0)
+            ConsumeChars(_charBuf.AsSpan(0, tailChars));
+
+        if (_lineBuf.Length > 0)
         {
-            char c = _charBuf[i];
+            ProcessLine(_lineBuf.ToString());
+            _lineBuf.Clear();
+        }
+
+        if (!_inToolCall && _holdBuf.Length > 0)
+        {
+            AppendAssistantProse(_holdBuf);
+            _holdBuf = string.Empty;
+        }
+        else if (_inToolCall && _xmlToolBuf.Length > 0)
+        {
+            StreamingToolCallSanitizer.ExtractXmlToolCalls(_xmlToolBuf.ToString(), _toolNames, _toolArgs);
+            _xmlToolBuf.Clear();
+        }
+    }
+
+    private void ConsumeChars(ReadOnlySpan<char> chars)
+    {
+        for (int i = 0; i < chars.Length; i++)
+        {
+            char c = chars[i];
             if (c == '\n')
             {
                 ProcessLine(_lineBuf.ToString());
@@ -625,15 +665,6 @@ sealed class SseResponseTee
             {
                 _lineBuf.Append(c);
             }
-        }
-    }
-
-    public void FlushPending()
-    {
-        if (_lineBuf.Length > 0)
-        {
-            ProcessLine(_lineBuf.ToString());
-            _lineBuf.Clear();
         }
     }
 
@@ -690,7 +721,7 @@ sealed class SseResponseTee
 
         try
         {
-            JsonNode? root = JsonNode.Parse(payload);
+            JsonNode? root = JsonNode.Parse(StreamingToolCallSanitizer.SanitizeLoneSurrogates(payload));
             if (root == null) return;
 
             UpstreamTimingsInfo? t = TryExtractTimings(root);
@@ -700,12 +731,9 @@ sealed class SseResponseTee
             JsonNode? delta = choices[0]?["delta"];
             if (delta == null) return;
 
-            if (delta["content"] is JsonValue cv && cv.TryGetValue<string>(out string? piece))
+            if (delta["content"] is JsonValue cv && cv.TryGetValue<string>(out string? piece) && !string.IsNullOrEmpty(piece))
             {
-                if (_assistantContent.Length < 4096)
-                {
-                    _assistantContent.Append(piece);
-                }
+                FilterAndAccumulateContent(piece);
             }
 
             if (delta["tool_calls"] is JsonArray tcs)
@@ -728,5 +756,69 @@ sealed class SseResponseTee
         catch (JsonException)
         {
         }
+    }
+
+    private void FilterAndAccumulateContent(string piece)
+    {
+        _holdBuf += piece;
+        while (_holdBuf.Length > 0)
+        {
+            if (_inToolCall)
+            {
+                int endP = _holdBuf.IndexOf(CloseToolCallTag, StringComparison.Ordinal);
+                if (endP < 0)
+                {
+                    int keep = Math.Min(_holdBuf.Length, CloseToolCallTag.Length - 1);
+                    int appendLen = _holdBuf.Length - keep;
+                    if (appendLen > 0)
+                    {
+                        if (_xmlToolBuf.Length < 16384)
+                            _xmlToolBuf.Append(_holdBuf, 0, Math.Min(appendLen, 16384 - _xmlToolBuf.Length));
+                        _holdBuf = _holdBuf[appendLen..];
+                    }
+                    break;
+                }
+
+                if (_xmlToolBuf.Length < 16384)
+                    _xmlToolBuf.Append(_holdBuf, 0, Math.Min(endP, 16384 - _xmlToolBuf.Length));
+                _xmlToolBuf.Append(CloseToolCallTag);
+                StreamingToolCallSanitizer.ExtractXmlToolCalls(_xmlToolBuf.ToString(), _toolNames, _toolArgs);
+                _xmlToolBuf.Clear();
+                _holdBuf = _holdBuf[(endP + CloseToolCallTag.Length)..];
+                _inToolCall = false;
+            }
+            else
+            {
+                int startP = _holdBuf.IndexOf(OpenToolCallTag, StringComparison.Ordinal);
+                if (startP >= 0)
+                {
+                    if (startP > 0)
+                        AppendAssistantProse(_holdBuf[..startP]);
+                    _xmlToolBuf.Clear();
+                    _xmlToolBuf.Append(OpenToolCallTag);
+                    _holdBuf = _holdBuf[(startP + OpenToolCallTag.Length)..];
+                    _inToolCall = true;
+                }
+                else
+                {
+                    int keep = StreamingToolCallSanitizer.PartialTagSuffixLen(_holdBuf, OpenToolCallTag);
+                    int emitLen = _holdBuf.Length - keep;
+                    if (emitLen > 0)
+                    {
+                        AppendAssistantProse(_holdBuf[..emitLen]);
+                        _holdBuf = _holdBuf[emitLen..];
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    private void AppendAssistantProse(string prose)
+    {
+        if (string.IsNullOrEmpty(prose) || _assistantContent.Length >= 4096)
+            return;
+        int take = Math.Min(prose.Length, 4096 - _assistantContent.Length);
+        _assistantContent.Append(prose, 0, take);
     }
 }

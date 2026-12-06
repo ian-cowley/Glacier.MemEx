@@ -83,6 +83,7 @@ int removedDecayed = engine.PruneDecayedTraces(minRecencyScore: 0.05);
 - **Automatic NPU or Offline Embeddings:** Discover local AMD XDNA 2 NPU sidecars (FastFlowLM / Lemonade) via `Glacier.Inference` when `EnableNpuEmbeddings = true`, or operate completely offline with `FastHashEmbeddingModel`.
 - **Token-Budgeted Knapsack Packing:** Pack selected memories and hierarchy headers strictly within `maxTokens` using `KnapsackPromptPacker` and `BreadcrumbTreeFolder`.
 - **Lifecycle Maintenance:** Export frequently accessed traces (`ExportConsolidationCandidates`) and prune explicit IDs (`PruneTraces`) or low-recency entries (`PruneDecayedTraces`).
+- **Streaming `<tool_call>` & UTF-8/JSON Hardening (`StreamingToolCallSanitizer`):** Flushes incomplete trailing UTF-8 sequences at SSE stream EOF, strips both closed `<think>...</think>` and prompt-injected `...</think>` prefixes, suppresses/extracts Qwen4 native XML and Qwen3 JSON `<tool_call>` blocks across split SSE boundaries, and repairs unpaired UTF-16 surrogates while preserving valid RFC 8259 surrogate pairs.
 
 ---
 

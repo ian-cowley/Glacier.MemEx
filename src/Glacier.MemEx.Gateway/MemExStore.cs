@@ -1130,10 +1130,7 @@ public sealed partial class MemExStore : IDisposable
     }
 
     public static string StripThinkBlocks(string text)
-    {
-        if (string.IsNullOrEmpty(text)) return string.Empty;
-        return ThinkBlockRegex().Replace(text, " ").Trim();
-    }
+        => StreamingToolCallSanitizer.StripThinkBlocks(text);
 
     private static string NormalizeWhitespace(string text)
     {
@@ -1172,9 +1169,6 @@ public sealed partial class MemExStore : IDisposable
 
     [GeneratedRegex(@"[A-Za-z][A-Za-z0-9_\-]{3,}")]
     private static partial Regex WordRegex();
-
-    [GeneratedRegex(@"<think>[\s\S]*?</think>", RegexOptions.IgnoreCase)]
-    private static partial Regex ThinkBlockRegex();
 
     [GeneratedRegex(@"\s+")]
     private static partial Regex MultiWhitespaceRegex();
