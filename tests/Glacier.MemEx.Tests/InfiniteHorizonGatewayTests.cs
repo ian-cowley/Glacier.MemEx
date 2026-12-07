@@ -547,6 +547,76 @@ public sealed class InfiniteHorizonGatewayTests : IDisposable
         Assert.Equal(2, reloaded.TurnsArchived);
     }
 
+    [Fact]
+    public void SessionArchiveStore_ErrorHeuristic_IgnoresZeroFailuresAndDetectsRealErrors()
+    {
+        var archive = new SessionArchiveStore(_storePath);
+        archive.ArchiveExchange(
+            rootSessionKey: "errheur123456789",
+            epochSessionKey: "errheur123456789",
+            epoch: 1,
+            requestMessages: new JsonArray
+            {
+                new JsonObject { ["role"] = "user", ["content"] = "Run dotnet test" },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["name"] = "shell",
+                    ["tool_call_id"] = "tc_ok_1",
+                    ["content"] = "Passed!  - Failed:     0, Passed:     6, Skipped:     0, Total:     6, Duration: 20 ms"
+                },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["name"] = "shell",
+                    ["tool_call_id"] = "tc_ok_2",
+                    ["content"] = "0 failed, 147 passed in 3.2s"
+                }
+            },
+            assistantText: "All tests passed cleanly.",
+            assistantToolNames: [],
+            assistantToolArgs: null);
+
+        string cleanSummary = archive.GetSessionSummary("errheur123456789");
+        Assert.Contains("Errors: 0", cleanSummary);
+
+        archive.ArchiveExchange(
+            rootSessionKey: "errheur123456789",
+            epochSessionKey: "errheur123456789",
+            epoch: 1,
+            requestMessages: new JsonArray
+            {
+                new JsonObject { ["role"] = "user", ["content"] = "Check failure modes" },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["name"] = "shell",
+                    ["tool_call_id"] = "tc_err_1",
+                    ["content"] = "Failed!  - Failed:     1, Passed:   146, Skipped:     0, Total:   147"
+                },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["name"] = "shell",
+                    ["tool_call_id"] = "tc_err_2",
+                    ["content"] = "MSBUILD : error MSB1009: Project file does not exist.\nExit code: 1"
+                },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["name"] = "shell",
+                    ["tool_call_id"] = "tc_err_3",
+                    ["content"] = "Invoke-WebRequest: No connection could be made because the target machine actively refused it.\nExit code: 1"
+                }
+            },
+            assistantText: "Captured 3 real errors.",
+            assistantToolNames: [],
+            assistantToolArgs: null);
+
+        string errSummary = archive.GetSessionSummary("errheur123456789");
+        Assert.Contains("Errors: 3", errSummary);
+    }
+
     private static JsonArray BuildMessages(string systemPrompt, params (string Role, string Content)[] turns)
     {
         var arr = new JsonArray

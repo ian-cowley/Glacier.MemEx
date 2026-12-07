@@ -1143,6 +1143,6 @@ public sealed partial class SessionArchiveStore
     [GeneratedRegex(@"(?:[A-Za-z]:\\|/)?(?:[A-Za-z0-9_.\-]+[/\\])*[A-Za-z0-9_.\-]+\.(?:cs|cpp|c|h|hpp|ts|tsx|js|jsx|py|json|jsonl|md|csproj|sln|yaml|yml|toml|sh|ps1|sql|comp|txt|log)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex FilePathRegex();
 
-    [GeneratedRegex(@"(?:\berror\s+[A-Z]{2}\d{4}\b|\bException\b|\bTraceback\b|\bFAILED\b|exit\s+code\s+[1-9]|not\s+found\s+in\s+file|oldString\s+not\s+found|permission\s+denied|\bERROR:)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    [GeneratedRegex(@"(?:\berror\s+[A-Z]{2,3}\d{4}\b|\bException\b|\bTraceback\b|\bBuild\s+FAILED\b|\bFailed!\s*-|\bFailed:\s*[1-9]\d*\b|\b[1-9]\d*\s+failed\b|\[FAIL\]|exit\s+(?:code|status):?\s*[1-9]|not\s+found\s+in\s+file|oldString\s+not\s+found|permission\s+denied|\bERROR:|\bFATAL:)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex ErrorRegex();
 }
