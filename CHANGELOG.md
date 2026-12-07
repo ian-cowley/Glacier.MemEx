@@ -2,6 +2,12 @@
 
 All notable changes to `Glacier.MemEx` are documented here.
 
+## [1.4.1] - 2026-12-07
+
+- Fixed `ArgumentException` (`The output char buffer is too small`) in `SseResponseTee.Feed` when `SseDoneHoldRelay` passes a complete SSE `data:` line exceeding `8,192` bytes by slicing UTF-8 decoding in `<= 4,096`-byte chunks into `_charBuf`.
+- Added zero-line-buffering passthrough fast-path in `Glacier.MemEx.Gateway` when requests supply client `tools`/`functions` (`SymbolicTrigger.HasClientTools`), bypassing `SseDoneHoldRelay` completely for agentic clients such as OpenCode.
+- Added regression tests in `SymbolicVerifierTests` covering `> 20,000`-byte SSE lines with multi-byte UTF-8 characters straddling `4,096`-byte slice boundaries and `HasClientTools` gating.
+
 ## [1.4.0] - 2026-12-07
 
 - Added opt-in Pattern B+ cache-preserving, fail-open symbolic verification middleware to `Glacier.MemEx.Gateway` (`SymbolicTrigger`, `PythonSandboxRunner`, `SymbolicVerifierMiddleware`, `SseDoneHoldRelay`) behind `--enable-symbolic-verifier`, `--verifier-python`, and `--verifier-timeout-ms` (default `off`, zero startup/runtime overhead when disabled).

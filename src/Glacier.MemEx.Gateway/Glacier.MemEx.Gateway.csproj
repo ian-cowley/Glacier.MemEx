@@ -5,13 +5,17 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>1.4.0</Version>
+    <Version>1.4.1</Version>
     <AssemblyName>Glacier.MemEx.Gateway</AssemblyName>
     <RootNamespace>Glacier.MemEx.Gateway</RootNamespace>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="../Glacier.MemEx/Glacier.MemEx.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Glacier.MemEx.Tests" />
   </ItemGroup>
 
 </Project>

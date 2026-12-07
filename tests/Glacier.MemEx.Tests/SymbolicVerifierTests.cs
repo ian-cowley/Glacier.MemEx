@@ -478,6 +478,72 @@ print(f"OK:{total}:{digest}")
         Assert.True(doneIdx > corrIdx, "Terminal data: [DONE] must come strictly AFTER verified correction.");
     }
 
+    [Fact]
+    public async Task SseDoneHoldRelay_And_SseResponseTee_HandleOver20KbLineWithMultiByteUtf8()
+    {
+        var relay = new SseDoneHoldRelay();
+        var tee = new SseResponseTee();
+        using var downstream = new MemoryStream();
+
+        // Build > 22 KB single SSE line with raw multi-byte UTF-8 characters straddling 4096-byte slice boundaries
+        var sb = new StringBuilder(24_000);
+        for (int i = 0; i < 4000; i++)
+            sb.Append('a');
+        sb.Append("🚀✨"); // 4-byte + 3-byte UTF-8 straddling 4096-byte boundary
+        for (int i = 0; i < 4100; i++)
+            sb.Append('b');
+        sb.Append("🧪");
+        for (int i = 0; i < 14_000; i++)
+            sb.Append('c');
+
+        string hugeLine =
+            "data: {\"id\":\"cmpl-big-1\",\"model\":\"qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"" +
+            sb.ToString() +
+            "\"}}]},\"finish_reason\":null}]}\n\n";
+        byte[] hugeBytes = Encoding.UTF8.GetBytes(hugeLine);
+        Assert.True(hugeBytes.Length > 20_000);
+
+        byte[] finishBytes = Encoding.UTF8.GetBytes(
+            "data: {\"id\":\"cmpl-big-1\",\"model\":\"qwen4\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+            "data: [DONE]\n\n");
+
+        await relay.FeedAndForwardAsync(hugeBytes, downstream, span => tee.Feed(span), CancellationToken.None);
+        await relay.FeedAndForwardAsync(finishBytes, downstream, span => tee.Feed(span), CancellationToken.None);
+        await relay.FlushTrailingAsync(downstream, span => tee.Feed(span), CancellationToken.None);
+        tee.FlushPending();
+
+        Assert.True(relay.SawDoneMarker);
+        Assert.Equal("tool_calls", relay.FinishReason);
+        Assert.Equal("cmpl-big-1", relay.StreamId);
+        string forwarded = Encoding.UTF8.GetString(downstream.ToArray());
+        Assert.Contains("🚀✨", forwarded, StringComparison.Ordinal);
+        Assert.Contains("🧪", forwarded, StringComparison.Ordinal);
+        Assert.Contains("\"finish_reason\":\"tool_calls\"", forwarded, StringComparison.Ordinal);
+        Assert.DoesNotContain("[DONE]", forwarded, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Trigger_HasClientTools_DetectsOpenCodeToolsAndFunctions()
+    {
+        JsonObject plain = BuildChatRequest("Hello");
+        Assert.False(SymbolicTrigger.HasClientTools(plain));
+
+        JsonObject withTools = BuildChatRequest("Hello");
+        withTools["tools"] = new JsonArray
+        {
+            new JsonObject
+            {
+                ["type"] = "function",
+                ["function"] = new JsonObject { ["name"] = "write", ["description"] = "Write file" }
+            }
+        };
+        Assert.True(SymbolicTrigger.HasClientTools(withTools));
+
+        JsonObject withFunctions = BuildChatRequest("Hello");
+        withFunctions["functions"] = new JsonArray { new JsonObject { ["name"] = "shell" } };
+        Assert.True(SymbolicTrigger.HasClientTools(withFunctions));
+    }
+
     // =========================================================================
     // Helpers
     // =========================================================================

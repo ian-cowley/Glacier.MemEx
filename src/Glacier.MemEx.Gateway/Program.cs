@@ -274,7 +274,11 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
             byte[] buffer = new byte[4096];
             int bytesRead;
 
-            if (!symbolicVerifier.Enabled)
+            bool useSseDoneHold = symbolicVerifier.Enabled
+                && parsedRequestRoot != null
+                && !SymbolicTrigger.HasClientTools(parsedRequestRoot);
+
+            if (!useSseDoneHold)
             {
                 while ((bytesRead = await upStream.ReadAsync(buffer, ctx.RequestAborted).ConfigureAwait(false)) > 0)
                 {
@@ -736,8 +740,14 @@ sealed class SseResponseTee
 
     public void Feed(ReadOnlySpan<byte> chunk)
     {
-        int chars = _utf8Decoder.GetChars(chunk, _charBuf, flush: false);
-        ConsumeChars(_charBuf.AsSpan(0, chars));
+        while (!chunk.IsEmpty)
+        {
+            int sliceLen = Math.Min(chunk.Length, 4096);
+            int chars = _utf8Decoder.GetChars(chunk[..sliceLen], _charBuf, flush: false);
+            if (chars > 0)
+                ConsumeChars(_charBuf.AsSpan(0, chars));
+            chunk = chunk[sliceLen..];
+        }
     }
 
     public void FlushPending()

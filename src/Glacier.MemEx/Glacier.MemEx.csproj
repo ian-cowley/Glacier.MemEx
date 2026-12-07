@@ -11,8 +11,8 @@
     
     <!-- Package Metadata -->
     <PackageId>Glacier.MemEx</PackageId>
-    <Version>1.4.0</Version>
-    <PackageReleaseNotes>v1.4.0: Added opt-in Pattern B+ cache-preserving fail-open symbolic verification middleware and 4-layer hardened pure-CPU Python sandbox to Glacier.MemEx.Gateway.</PackageReleaseNotes>
+    <Version>1.4.1</Version>
+    <PackageReleaseNotes>v1.4.1: Fixed SseResponseTee.Feed >8 KB SSE line UTF-8 char-buffer overflow and bypassed SseDoneHoldRelay on client-tools SSE streams; builds on v1.4.0 Pattern B+ symbolic verification middleware.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier Software</Company>
     <Product>Glacier .NET 10 Ecosystem</Product>
