@@ -2,6 +2,13 @@
 
 All notable changes to `Glacier.MemEx` are documented here.
 
+## [1.5.0] - 2026-12-07
+
+- Added out-of-band lossless per-session JSONL archiver (`SessionArchiveStore`) to `Glacier.MemEx.Gateway`, saving delta-deduped user/tool/assistant turns (up to `64 KB`/msg with extracted file paths, tool names, error flags, and compaction epochs) under `<store_dir>/sessions/<root_id_12>.jsonl` without mutating active prompts.
+- Added safe compaction epoch linking to `SessionMemoryCache`: links compacted epochs to their active root session **only** when both `systemHash` matches within `<= 30 min` and incoming messages carry an explicit `<conversation-checkpoint>` or non-XML-doc `<summary>` tag, reusing the byte-identical frozen Turn-1 recall block so the system prompt stays prefix-cached across compactions.
+- Added zero-dependency Streamable-HTTP JSON-RPC 2.0 MCP endpoint (`McpEndpointHandler`, `POST /mcp`, `GET /mcp` 405 status, `DELETE /mcp` 204) exposing 4 read-only pull tools (`search_history`, `get_turn`, `get_session_summary`, `list_sessions`) backed by hybrid BM25 + exact path/symbol boost + `FastHash` vector search and hard-capped at `<= 4,000` chars per response.
+- Exposed `session_archive` (`sessions_archived`, `turns_archived`, `linked_epochs`, `archive_dir`) and `mcp_calls` in `GET /memex/status`.
+
 ## [1.4.1] - 2026-12-07
 
 - Fixed `ArgumentException` (`The output char buffer is too small`) in `SseResponseTee.Feed` when `SseDoneHoldRelay` passes a complete SSE `data:` line exceeding `8,192` bytes by slicing UTF-8 decoding in `<= 4,096`-byte chunks into `_charBuf`.

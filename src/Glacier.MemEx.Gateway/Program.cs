@@ -114,6 +114,8 @@ builder.WebHost.ConfigureKestrel(kestrel =>
 var memExStore = new MemExStore(storePath, maxRecallTokens, embeddingEndpoint);
 var memExMetrics = new MemExMetrics(storePath, memExStore);
 var sessionCache = new SessionMemoryCache(capacity: 64);
+var sessionArchive = new SessionArchiveStore(storePath, memExStore);
+var mcpHandler = new McpEndpointHandler(sessionArchive);
 var dreamConsolidator = new DreamConsolidator(memExStore, memExMetrics, upstreamClient, upstreamUrl, dreamIdleSec);
 string resolvedVerifierPython = enableSymbolicVerifier
     ? PythonSandboxRunner.ResolvePythonExecutable(verifierPythonPath)
@@ -128,6 +130,8 @@ var symbolicVerifier = new SymbolicVerifierMiddleware(symbolicOptions, pythonSan
 builder.Services.AddSingleton(memExStore);
 builder.Services.AddSingleton(memExMetrics);
 builder.Services.AddSingleton(sessionCache);
+builder.Services.AddSingleton(sessionArchive);
+builder.Services.AddSingleton(mcpHandler);
 builder.Services.AddSingleton(dreamConsolidator);
 builder.Services.AddSingleton(pythonSandbox);
 builder.Services.AddSingleton(symbolicVerifier);
@@ -141,7 +145,8 @@ app.Use(async (context, next) =>
 {
     context.Response.Headers["Access-Control-Allow-Origin"] = "*";
     context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
-    context.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With";
+    context.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With, Mcp-Session-Id, MCP-Protocol-Version";
+    context.Response.Headers["Access-Control-Expose-Headers"] = "Mcp-Session-Id, MCP-Protocol-Version";
     if (HttpMethods.IsOptions(context.Request.Method))
     {
         context.Response.StatusCode = StatusCodes.Status204NoContent;
@@ -207,10 +212,9 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
                 {
                     sessionInfo = SessionMemoryCache.ExtractSessionInfo(messages);
                     recallResult = await sessionCache.GetOrFreezeRecallAsync(
-                        sessionInfo.SessionKey,
-                        sessionInfo.FirstUserText,
+                        sessionInfo,
                         turn1RecallFactory,
-                        ctx.RequestAborted).ConfigureAwait(false);
+                        cancellationToken: ctx.RequestAborted).ConfigureAwait(false);
 
                     if (!string.IsNullOrWhiteSpace(recallResult.FrozenContext))
                     {
@@ -373,10 +377,30 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
             await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
         }
 
-        // 3. Automatically capture high-signal episodic trace + usefulness telemetry after successful turn
+        // 3. Automatically capture high-signal episodic trace + lossless out-of-band archive + telemetry after successful turn
         bool captured = false;
+        int archivedCount = 0;
         if (upResp.IsSuccessStatusCode && sessionInfo != null)
         {
+            try
+            {
+                string rootSessKey = !string.IsNullOrEmpty(recallResult?.RootSessionKey)
+                    ? recallResult.RootSessionKey
+                    : sessionInfo.SessionKey;
+                archivedCount = sessionArchive.ArchiveExchange(
+                    rootSessionKey: rootSessKey,
+                    epochSessionKey: sessionInfo.SessionKey,
+                    epoch: recallResult?.Epoch ?? 1,
+                    requestMessages: parsedRequestRoot?["messages"] as JsonArray,
+                    assistantText: assistantText,
+                    assistantToolNames: toolNames,
+                    assistantToolArgs: toolArgsText);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[memex-gw] Archive warning: {ex.Message}");
+            }
+
             try
             {
                 memExMetrics.RecordTurn(
@@ -418,11 +442,14 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
             : string.IsNullOrEmpty(recallResult.FrozenContext) ? (recallResult.CacheHit ? "hit-empty" : "miss-empty")
             : (recallResult.CacheHit ? $"hit({recallResult.FrozenContext.Length}c)" : $"miss({recallResult.FrozenContext.Length}c)");
 
+        string epochTag = recallResult is { Epoch: > 1 }
+            ? $" root={(recallResult.RootSessionKey.Length >= 8 ? recallResult.RootSessionKey[..8] : recallResult.RootSessionKey)} ep={recallResult.Epoch}"
+            : string.Empty;
         string symTag = symResult is { Triggered: true } ? $" sym={symResult.Outcome}" : string.Empty;
         Console.WriteLine(
-            $"[memex-gw] req#{reqId} sess={sessShort} turn={sessionInfo?.TurnCount ?? 0} " +
+            $"[memex-gw] req#{reqId} sess={sessShort}{epochTag} turn={sessionInfo?.TurnCount ?? 0} " +
             $"recall={recallTag} stream={(isSse ? 1 : 0)} status={(int)upResp.StatusCode} " +
-            $"dur={sw.ElapsedMilliseconds}ms captured={(captured ? 1 : 0)}{symTag}");
+            $"dur={sw.ElapsedMilliseconds}ms captured={(captured ? 1 : 0)} arch={archivedCount}{symTag}");
         Console.Out.Flush();
     }
     catch (HttpRequestException ex)
@@ -463,6 +490,25 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
 });
 
 // ============================================================================
+// Streamable-HTTP MCP Endpoint (POST /mcp, GET /mcp, DELETE /mcp)
+// ============================================================================
+app.MapPost("/mcp", async (HttpContext ctx) =>
+{
+    await mcpHandler.HandleHttpPostAsync(ctx).ConfigureAwait(false);
+});
+
+app.MapGet("/mcp", async (HttpContext ctx) =>
+{
+    await mcpHandler.HandleHttpGetAsync(ctx).ConfigureAwait(false);
+});
+
+app.MapDelete("/mcp", (HttpContext ctx) =>
+{
+    ctx.Response.StatusCode = StatusCodes.Status204NoContent;
+    return Task.CompletedTask;
+});
+
+// ============================================================================
 // Glacier.MemEx Inspection & Control Endpoints
 // ============================================================================
 app.MapGet("/memex/status", () =>
@@ -488,6 +534,14 @@ app.MapGet("/memex/status", () =>
         total_dreams_created = dreamConsolidator.TotalDreamsCreated,
         last_user_activity_utc = dreamConsolidator.LastUserActivityUtc.ToString("O", CultureInfo.InvariantCulture),
         last_dream_utc = dreamConsolidator.LastDreamUtc?.ToString("O", CultureInfo.InvariantCulture),
+        session_archive = new
+        {
+            sessions_archived = sessionArchive.SessionsArchived,
+            turns_archived = sessionArchive.TurnsArchived,
+            linked_epochs = sessionCache.LinkedEpochsCount,
+            archive_dir = sessionArchive.SessionsDirectory
+        },
+        mcp_calls = mcpHandler.TotalCalls,
         symbolic_verifier = symbolicVerifier.GetStatusJsonObject()
     }, jsonResponseOpts);
 });
@@ -617,8 +671,9 @@ app.MapPost("/memex/dream", async (HttpContext ctx) =>
 
 Console.WriteLine(
     $"[memex-gw] Listening on http://{listenHost}:{listenPort} -> upstream {upstreamUrl} " +
-    $"(Store={memExStore.StorePath}, ActiveMem={memExStore.Engine.Count}, RecallBudget={maxRecallTokens}t, " +
-    $"DreamIdle={dreamIdleSec}s, SymVerifier={(enableSymbolicVerifier ? $"on:{pythonSandbox.PythonExecutable}/{verifierTimeoutMs}ms" : "off")})");
+    $"(Store={memExStore.StorePath}, ActiveMem={memExStore.Engine.Count}, ArchivedSess={sessionArchive.SessionsArchived}, " +
+    $"RecallBudget={maxRecallTokens}t, DreamIdle={dreamIdleSec}s, MCP=/mcp, " +
+    $"SymVerifier={(enableSymbolicVerifier ? $"on:{pythonSandbox.PythonExecutable}/{verifierTimeoutMs}ms" : "off")})");
 Console.Out.Flush();
 
 app.Run();

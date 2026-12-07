@@ -124,13 +124,22 @@ Optional Pattern B+ Symbolic Verification flags (opt-in, disabled by default):
 | Endpoint | Purpose |
 | :--- | :--- |
 | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` | Transparent OpenAI proxy (SSE + JSON, up to 32 MB request body) |
-| `GET /memex/status` | Raw, consolidated, and dream counts; active cached sessions; idle time; `symbolic_verifier` telemetry (`enabled`, `triggered`, `checker_pass`, `verified_overrides`, `fail_open_reverts`) |
+| `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Streamable-HTTP JSON-RPC 2.0 MCP server exposing read-only session archive pull tools (`search_history`, `get_turn`, `get_session_summary`, `list_sessions`, hard-capped `<= 4,000` chars) |
+| `GET /memex/status` | Raw, consolidated, and dream counts; active cached sessions; `session_archive` (`sessions_archived`, `turns_archived`, `linked_epochs`); `mcp_calls`; `symbolic_verifier` telemetry |
 | `GET /memex/memories` | List stored raw traces and consolidated dream memories |
 | `DELETE /memex/memories/{id}` | Remove a memory by full ID or unique prefix (`>= 6` chars) |
 | `GET /memex/metrics` | `with_recall` vs `without_recall` cohorts, dream compression ratio, top/low-utility memories |
 | `GET /memex/recall-preview?q=...` | Dry-run Turn-1 recall and domain/utility filtering without calling the LLM |
 | `POST /memex/remember` | Store an explicit memory (`content`, `entities`, `breadcrumbs`, `importance`) |
 | `POST /memex/dream` | Trigger a Sleep Consolidation cycle immediately |
+
+### Infinite-Horizon Session Archive & Streamable-HTTP MCP (`POST /mcp`)
+
+To prevent post-compaction amnesia without ever mutating active `messages[]` (preserving `Glacier.Strix`'s `99.5%` GPU KV prefix cache), `Glacier.MemEx.Gateway` runs an out-of-band per-session archiver (`SessionArchiveStore`) after each completed response:
+
+- **Lossless Out-of-Band Archive:** Appends delta-deduped user, tool, and assistant turns (up to `64 KB`/msg, preserving file paths, tool names, error flags, and monotonic turn numbers) to `<store_dir>/sessions/<root_id_12>.jsonl`.
+- **Safe Compaction Epoch Linking:** When an agent compacts history, `SessionMemoryCache` links the new epoch to the active root session **only** if both `SHA256(system)` matches an active session seen within `30` minutes and the early user/assistant messages contain `<conversation-checkpoint>` or a non-XML-doc `<summary>` tag. Linked epochs reuse the byte-identical frozen Turn-1 recall block (preventing system-prompt drift) and share the same root session archive.
+- **Pull-Based Retrieval via `POST /mcp`:** Agent clients (such as OpenCode remote MCP) query `http://<gateway-host>:8085/mcp` on demand using 4 read-only tools (`search_history`, `get_turn`, `get_session_summary`, `list_sessions`) backed by hybrid BM25 + path/symbol boost + `FastHash` vector scoring, strictly capped at `<= 4,000` chars per call so history lookup cannot re-bloat active context.
 
 ### Measured Impact (OpenCode + Glacier.Strix)
 
@@ -166,7 +175,7 @@ Evaluated live against `Glacier.Strix` (`Qwen4-35B-A3B UD-Q4_K_XL` on EVO-X1, 44
 - [User Manual](docs/manual.md) — `MemExEngine`, `MemExOptions`, `EpisodicTrace`, `StreamingToolCallSanitizer`, `Glacier.MemEx.Gateway`, and pruning APIs
 - [Architecture](docs/architecture.md) — ACT-R temporal decay, FWHT 1-bit + FP32 recall, cached CSR PPR, knapsack packing, and Gateway recall/consolidation
 - [Benchmarks](docs/benchmarks.md) — Empirical Release latencies for `StreamingToolCallSanitizer`, `SseResponseTee`, and Turn-1 gated recall
-- [Changelog](CHANGELOG.md) — Version history (`v1.4.0`)
+- [Changelog](CHANGELOG.md) — Version history (`v1.5.0`)
 
 ---
 
