@@ -76,3 +76,25 @@ var trace = new EpisodicTrace
 - **`ExportConsolidationCandidates(int maxCount = ..., int minAccessCount = ...)`:** Returns frequently accessed traces ordered for downstream summarization or archival.
 - **`PruneTraces(IEnumerable<string> traceIds)`:** Removes specific trace IDs and invalidates the cached entity graph.
 - **`PruneDecayedTraces(double minRecencyScore = 0.05, long? currentTimestampUs = null)`:** Drops traces whose ACT-R recency score has fallen below `minRecencyScore`.
+
+---
+
+## 4. Streaming Sanitization & `Glacier.MemEx.Gateway`
+
+### `StreamingToolCallSanitizer`
+
+Static helper in `Glacier.MemEx` for normalizing streamed LLM output before episodic capture:
+
+- `StripThinkBlocks(string text)` — Removes `<think>...</think>` spans and prompt-injected leading `...</think>` reasoning prefixes.
+- `ExtractXmlToolCalls(string text, ICollection<string> toolNames, StringBuilder? argsSummary = null, int maxArgsChars = 1024)` — Extracts Qwen4 `<function=...><parameter=...>...</parameter></function>` XML and Qwen3 JSON `<tool_call>` payloads.
+- `StripReasoningAndToolCallXml(string text)` — Removes both thinking prefixes and `<tool_call>` XML blocks from prose.
+- `PartialTagSuffixLen(string buffer, string tag)` — Returns the trailing suffix length matching a proper prefix of `<tool_call>` so streaming filters hold split tags across chunks.
+- `SanitizeLoneSurrogates(string json)` — Preserves valid `\uD800..\uDBFF\uDC00..\uDFFF` RFC 8259 surrogate pairs while replacing unpaired surrogate escapes with `\ufffd`.
+
+### `Glacier.MemEx.Gateway` (`MemExStore`, `SseResponseTee`, `DreamConsolidator`)
+
+Run `src/Glacier.MemEx.Gateway` as an OpenAI-compatible HTTP proxy in front of an upstream LLM server (`--host`, `--port`, `--upstream`, `--store`, `--dream-idle-sec`, `--max-recall-tokens`):
+
+- **Turn-1 Frozen Recall & Gating (`MemExStore.RecallForTurn1Async` / `RecallWithDetailsAsync`):** Queries `MemExEngine` once on Turn 1, filters candidates against `suppressedLowUtilityIds` and domain entity/keyword overlap (`ExtractEntities`, `FindDomainOverlaps`), and caches the frozen `[Glacier MemEx Recalled Context]` block per session SHA-256 key (`SessionMemoryCache`).
+- **SSE Tee (`SseResponseTee`):** Feeds raw UTF-8 SSE chunks (`Feed` + `FlushPending`), flushes incomplete multibyte sequences on EOF, strips `<tool_call>` XML via `StreamingToolCallSanitizer`, and captures `timings` (`cache_n`, `prompt_n`, `predicted_per_second`) without blocking downstream bytes.
+- **Management Endpoints:** `/memex/status`, `/memex/memories`, `DELETE /memex/memories/{id}`, `/memex/metrics`, `/memex/recall-preview?q=...`, `POST /memex/remember`, and `POST /memex/dream`.

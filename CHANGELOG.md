@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.MemEx` are documented here.
 
+## v1.3.1
+
+- Aligned `Glacier.Inference` `1.12.0` and `Glacier.Rag` `1.4.6` dependencies.
+
 ## v1.3.0
 
 - Added `Glacier.MemEx.Gateway` with frozen Turn-1 recall, idle sleep consolidation, domain/utility gating, and telemetry.

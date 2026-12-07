@@ -83,7 +83,7 @@ int removedDecayed = engine.PruneDecayedTraces(minRecencyScore: 0.05);
 - **Automatic NPU or Offline Embeddings:** Discover local AMD XDNA 2 NPU sidecars (FastFlowLM / Lemonade) via `Glacier.Inference` when `EnableNpuEmbeddings = true`, or operate completely offline with `FastHashEmbeddingModel`.
 - **Token-Budgeted Knapsack Packing:** Pack selected memories and hierarchy headers strictly within `maxTokens` using `KnapsackPromptPacker` and `BreadcrumbTreeFolder`.
 - **Lifecycle Maintenance:** Export frequently accessed traces (`ExportConsolidationCandidates`) and prune explicit IDs (`PruneTraces`) or low-recency entries (`PruneDecayedTraces`).
-- **Streaming `<tool_call>` & UTF-8/JSON Hardening (`StreamingToolCallSanitizer`):** Flushes incomplete trailing UTF-8 sequences at SSE stream EOF, strips both closed `<think>...</think>` and prompt-injected `...</think>` prefixes, suppresses/extracts Qwen4 native XML and Qwen3 JSON `<tool_call>` blocks across split SSE boundaries, and repairs unpaired UTF-16 surrogates while preserving valid RFC 8259 surrogate pairs.
+- **Streaming `<tool_call>` & UTF-8/JSON Hardening (`StreamingToolCallSanitizer` & `SseResponseTee`):** `StreamingToolCallSanitizer` strips both closed `<think>...</think>` and prompt-injected `...</think>` prefixes, extracts Qwen4 native XML and Qwen3 JSON `<tool_call>` blocks, and repairs unpaired UTF-16 surrogates while preserving valid RFC 8259 surrogate pairs. In `Glacier.MemEx.Gateway`, `SseResponseTee` decodes incremental UTF-8 SSE frames (flushing trailing bytes at EOF), holds partial `<tool_call>` prefixes across chunks, suppresses raw XML from assistant text, and extracts upstream `timings`.
 
 ---
 
@@ -93,7 +93,7 @@ int removedDecayed = engine.PruneDecayedTraces(minRecencyScore: 0.05);
 
 ### How It Preserves Prefix Caching
 
-Mutating the system prompt between turns invalidates KV/SSM prefix caches and forces multi-second re-prefills. The gateway avoids this by keying each conversation on `SHA256(system_text + "\0" + first_user_text)` inside a 64-session LRU cache. On Turn 1, it queries `MemExEngine` once (within `--max-recall-tokens`, default `350`) and freezes the exact `[Glacier MemEx Recalled Context]` block for that session. Turns 2 through N re-inject that byte-identical block into the first `system`/`developer` message (or prepend it to the first `user` message if no system message exists), handling both string and array-of-parts OpenAI content formats. Streaming SSE responses pass through chunk-by-chunk with `TCP_NODELAY` and disabled response buffering while a non-blocking tee extracts assistant text, tool calls, and upstream `timings` for capture.
+Mutating the system prompt between turns invalidates KV/SSM prefix caches and forces multi-second re-prefills. The gateway avoids this by keying each conversation on `SHA256(system_text + "\0" + first_user_text)` inside a 64-session LRU cache. On Turn 1, it queries `MemExEngine` once (within `--max-recall-tokens`, default `350`) and freezes the exact `[Glacier MemEx Recalled Context]` block for that session. Turns 2 through N re-inject that byte-identical block into the first `system`/`developer` message (or prepend it to the first `user` message if no system message exists), handling both string and array-of-parts OpenAI content formats. Streaming SSE responses pass through chunk-by-chunk with `TCP_NODELAY` and disabled response buffering while `SseResponseTee` extracts assistant text, tool calls, and upstream `timings` for capture.
 
 ### Domain Filtering, Utility Gating, and Sleep Consolidation
 
@@ -141,9 +141,10 @@ In multi-turn C# coding runs with OpenCode routed through `Glacier.MemEx.Gateway
 
 ## Documentation
 
-- [User Manual](docs/manual.md) — `MemExEngine`, `MemExOptions`, `EpisodicTrace`, NPU discovery, and pruning APIs
-- [Architecture](docs/architecture.md) — ACT-R temporal decay, FWHT 1-bit + FP32 recall, cached CSR PPR, and knapsack packing
-- [Changelog](CHANGELOG.md) — Version history
+- [User Manual](docs/manual.md) — `MemExEngine`, `MemExOptions`, `EpisodicTrace`, `StreamingToolCallSanitizer`, `Glacier.MemEx.Gateway`, and pruning APIs
+- [Architecture](docs/architecture.md) — ACT-R temporal decay, FWHT 1-bit + FP32 recall, cached CSR PPR, knapsack packing, and Gateway recall/consolidation
+- [Benchmarks](docs/benchmarks.md) — Empirical Release latencies for `StreamingToolCallSanitizer`, `SseResponseTee`, and Turn-1 gated recall
+- [Changelog](CHANGELOG.md) — Version history (`v1.3.1`)
 
 ---
 
