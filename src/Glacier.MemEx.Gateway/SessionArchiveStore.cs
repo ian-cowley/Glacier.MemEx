@@ -68,6 +68,8 @@ public sealed partial class SessionArchiveStore
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     private sealed class SessionBucket
     {
         public required string RootId12 { get; init; }
@@ -848,7 +850,7 @@ public sealed partial class SessionArchiveStore
         {
             Directory.CreateDirectory(_sessionsDir);
             string line = JsonSerializer.Serialize(record, JsonLineOpts) + "\n";
-            File.AppendAllText(bucket.FilePath, line, Encoding.UTF8);
+            File.AppendAllText(bucket.FilePath, line, Utf8NoBom);
         }
     }
 

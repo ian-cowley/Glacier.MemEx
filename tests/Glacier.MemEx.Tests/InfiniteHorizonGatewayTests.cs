@@ -519,6 +519,34 @@ public sealed class InfiniteHorizonGatewayTests : IDisposable
         Assert.Equal(-32602, JsonNode.Parse(badTool.JsonBody!)!["error"]!["code"]!.GetValue<int>());
     }
 
+    [Fact]
+    public void SessionArchiveStore_PersistsUtf8JsonlWithoutBom()
+    {
+        var archive = new SessionArchiveStore(_storePath);
+        archive.ArchiveExchange(
+            rootSessionKey: "bomtest123456789",
+            epochSessionKey: "bomtest123456789",
+            epoch: 1,
+            requestMessages: new JsonArray
+            {
+                new JsonObject { ["role"] = "user", ["content"] = "Check UTF-8 BOM handling in JSONL archive." }
+            },
+            assistantText: "Verified BOM-free UTF-8 JSONL persistence.",
+            assistantToolNames: [],
+            assistantToolArgs: null);
+
+        string[] files = Directory.GetFiles(archive.SessionsDirectory, "bomtest12345*.jsonl");
+        Assert.Single(files);
+
+        byte[] bytes = File.ReadAllBytes(files[0]);
+        Assert.True(bytes.Length >= 3);
+        Assert.False(bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF);
+        Assert.Equal((byte)'{', bytes[0]);
+
+        var reloaded = new SessionArchiveStore(_storePath);
+        Assert.Equal(2, reloaded.TurnsArchived);
+    }
+
     private static JsonArray BuildMessages(string systemPrompt, params (string Role, string Content)[] turns)
     {
         var arr = new JsonArray
