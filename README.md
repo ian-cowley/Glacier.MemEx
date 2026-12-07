@@ -111,13 +111,20 @@ dotnet run --project src/Glacier.MemEx.Gateway/Glacier.MemEx.Gateway.csproj -c R
   --host 0.0.0.0 --port 8085 \
   --upstream http://127.0.0.1:8086 \
   --store ./memex_store.jsonl \
-  --dream-idle-sec 300
+  --dream-idle-sec 300 \
+  --enable-symbolic-verifier
 ```
+
+Optional Pattern B+ Symbolic Verification flags (opt-in, disabled by default):
+
+- `--enable-symbolic-verifier` — Enables cache-preserving, fail-open fenced-Python verification on symbolic/CSP/SQL/exact-arithmetic turns while leaving Turn 1 and client-`tools` loops untouched (`tools` omitted on all follow-up turns to preserve `100%` of the Turn-1 KV prefix cache). On `stream=true`, Turn 1 streams immediately at full speed while holding only `[DONE]` to append `\n\n> **[Verified Correction]**` if a sandboxed Python solver verifies a correction.
+- `--verifier-python <path>` — Explicit Python 3 executable for the isolated `-I -S` pure-CPU sandbox (default: auto-detects `python3`/`python`).
+- `--verifier-timeout-ms <ms>` — Per-execution sandbox timeout with process-tree termination (default: `3000`).
 
 | Endpoint | Purpose |
 | :--- | :--- |
 | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` | Transparent OpenAI proxy (SSE + JSON, up to 32 MB request body) |
-| `GET /memex/status` | Raw, consolidated, and dream counts; active cached sessions; idle time |
+| `GET /memex/status` | Raw, consolidated, and dream counts; active cached sessions; idle time; `symbolic_verifier` telemetry (`enabled`, `triggered`, `checker_pass`, `verified_overrides`, `fail_open_reverts`) |
 | `GET /memex/memories` | List stored raw traces and consolidated dream memories |
 | `DELETE /memex/memories/{id}` | Remove a memory by full ID or unique prefix (`>= 6` chars) |
 | `GET /memex/metrics` | `with_recall` vs `without_recall` cohorts, dream compression ratio, top/low-utility memories |
@@ -128,6 +135,21 @@ dotnet run --project src/Glacier.MemEx.Gateway/Glacier.MemEx.Gateway.csproj -c R
 ### Measured Impact (OpenCode + Glacier.Strix)
 
 In multi-turn C# coding runs with OpenCode routed through `Glacier.MemEx.Gateway` into [`Glacier.Strix`](https://github.com/ian-cowley/Glacier.Strix) (`Qwen4-35B-A3B` on AMD Strix Point), frozen Turn-1 recall preserved **`98.88%` prefix cache hits** (`~200 ms` TTFT on cached turns). On the `ConsoleApp06` benchmark run after domain and utility gating, total end-to-end wall time dropped to **`197.7s` (`3m 17s`)** with **`28/28` follow-through hits**, tool errors fell from **`3` to `1`**, and cross-domain server memories stayed out of C# application prompts.
+
+### Pattern B+ Symbolic Verification (`--enable-symbolic-verifier`)
+
+When started with `--enable-symbolic-verifier`, the gateway runs an opt-in, cache-preserving post-hoc Python verifier (`SymbolicTrigger`, `PythonSandboxRunner`, `SymbolicVerifierMiddleware`). Turn 1 runs untouched and client `tools` loops always skip. On structural symbolic prompts (CSP, executable SQL, exact arithmetic/IEEE-754, or symbolic truncation), the gateway tail-appends a plain fenced-Python check without `# Tools` schema injection, keeping `100%` of Turn-1 tokens in the upstream KV cache. Clean assertion failures route directly to a sandboxed Python solver (up to 1 retry) and fail open to Turn 1 on any pass, crash, timeout, or parse error.
+
+Evaluated live against `Glacier.Strix` (`Qwen4-35B-A3B UD-Q4_K_XL` on EVO-X1, 44-item 6-axis limits suite + 2 V3 symbolic failure tasks):
+
+| Metric | Baseline (`effort=off`) | Pattern B+ (`--enable-symbolic-verifier`) | Delta |
+| :--- | :---: | :---: | :---: |
+| **44-Item Limits Strict Accuracy** | `39/44` (`88.64%`) | **`43/44` (`97.73%`)** | **`+4 W→R` (`5/6` axes `100%`)** |
+| **Right → Wrong Regressions** | — | **`0/44` (`0.0%`)** | **Zero regressions** |
+| **Balanced Controls** | `7/7` (`100%`) | **`7/7` (`100%`)** | **Unchanged** |
+| **Calibration (Brier / ECE-5)** | `0.0922` / `0.0834` | **`0.0202` / `0.0039`** | **`-78.1%` / `-95.4%`** |
+| **Live Turn-1 KV Prefix Reuse** | — | **`100.0%`** (`1,160/1,160`, `430/430`) | **Zero prefix bust** |
+| **Amortized Wall Overhead** | `1,671.3s` | **`1,932.7s`** (`+261.4s` on `10/44` turns) | **`+15.64%`** |
 
 ---
 
@@ -144,7 +166,7 @@ In multi-turn C# coding runs with OpenCode routed through `Glacier.MemEx.Gateway
 - [User Manual](docs/manual.md) — `MemExEngine`, `MemExOptions`, `EpisodicTrace`, `StreamingToolCallSanitizer`, `Glacier.MemEx.Gateway`, and pruning APIs
 - [Architecture](docs/architecture.md) — ACT-R temporal decay, FWHT 1-bit + FP32 recall, cached CSR PPR, knapsack packing, and Gateway recall/consolidation
 - [Benchmarks](docs/benchmarks.md) — Empirical Release latencies for `StreamingToolCallSanitizer`, `SseResponseTee`, and Turn-1 gated recall
-- [Changelog](CHANGELOG.md) — Version history (`v1.3.1`)
+- [Changelog](CHANGELOG.md) — Version history (`v1.4.0`)
 
 ---
 

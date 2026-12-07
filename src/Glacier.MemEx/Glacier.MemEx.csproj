@@ -11,8 +11,8 @@
     
     <!-- Package Metadata -->
     <PackageId>Glacier.MemEx</PackageId>
-    <Version>1.3.1</Version>
-    <PackageReleaseNotes>v1.3.1: Aligned Glacier.Inference 1.12.0 and Glacier.Rag 1.4.6 dependencies.</PackageReleaseNotes>
+    <Version>1.4.0</Version>
+    <PackageReleaseNotes>v1.4.0: Added opt-in Pattern B+ cache-preserving fail-open symbolic verification middleware and 4-layer hardened pure-CPU Python sandbox to Glacier.MemEx.Gateway.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier Software</Company>
     <Product>Glacier .NET 10 Ecosystem</Product>

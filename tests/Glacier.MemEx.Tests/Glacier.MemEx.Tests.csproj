@@ -27,6 +27,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Glacier.MemEx\Glacier.MemEx.csproj" />
+    <ProjectReference Include="..\..\src\Glacier.MemEx.Gateway\Glacier.MemEx.Gateway.csproj" />
   </ItemGroup>
 
 </Project>

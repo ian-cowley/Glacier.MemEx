@@ -19,6 +19,9 @@ string storePath = "./memex_store.jsonl";
 int dreamIdleSec = 300;
 int maxRecallTokens = 350;
 string? embeddingEndpoint = null;
+bool enableSymbolicVerifier = false;
+string? verifierPythonPath = null;
+int verifierTimeoutMs = 3000;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -30,6 +33,9 @@ for (int i = 0; i < args.Length; i++)
     else if (a == "--dream-idle-sec" && i + 1 < args.Length && int.TryParse(args[++i], out int d)) dreamIdleSec = d;
     else if (a == "--max-recall-tokens" && i + 1 < args.Length && int.TryParse(args[++i], out int m)) maxRecallTokens = m;
     else if (a == "--embedding-endpoint" && i + 1 < args.Length) embeddingEndpoint = args[++i];
+    else if (a == "--enable-symbolic-verifier") enableSymbolicVerifier = true;
+    else if (a == "--verifier-python" && i + 1 < args.Length) verifierPythonPath = args[++i];
+    else if (a == "--verifier-timeout-ms" && i + 1 < args.Length && int.TryParse(args[++i], out int vt) && vt > 0) verifierTimeoutMs = vt;
     else if (a is "-h" or "--help")
     {
         Console.WriteLine("Glacier.MemEx.Gateway — Transparent Memory & Idle Sleep Consolidation Gateway");
@@ -40,6 +46,9 @@ for (int i = 0; i < args.Length; i++)
         Console.WriteLine("  --dream-idle-sec <sec>       Idle seconds before Sleep Consolidation runs (default: 300)");
         Console.WriteLine("  --max-recall-tokens <N>      Max Turn-1 frozen recall token budget (default: 350)");
         Console.WriteLine("  --embedding-endpoint <url>   Optional NPU/OpenAI embedding endpoint (default: built-in FastHash 384d)");
+        Console.WriteLine("  --enable-symbolic-verifier   Enable Pattern B+ cache-preserving fenced-Python fail-open verifier (default: off)");
+        Console.WriteLine("  --verifier-python <path>     Python 3 executable for symbolic sandbox (default: auto-detect python3/python)");
+        Console.WriteLine("  --verifier-timeout-ms <ms>   Per-execution sandbox timeout in milliseconds (default: 3000)");
         return;
     }
 }
@@ -106,11 +115,22 @@ var memExStore = new MemExStore(storePath, maxRecallTokens, embeddingEndpoint);
 var memExMetrics = new MemExMetrics(storePath, memExStore);
 var sessionCache = new SessionMemoryCache(capacity: 64);
 var dreamConsolidator = new DreamConsolidator(memExStore, memExMetrics, upstreamClient, upstreamUrl, dreamIdleSec);
+string resolvedVerifierPython = enableSymbolicVerifier
+    ? PythonSandboxRunner.ResolvePythonExecutable(verifierPythonPath)
+    : (verifierPythonPath ?? (OperatingSystem.IsWindows() ? "python" : "python3"));
+var symbolicOptions = new SymbolicVerifierOptions(
+    Enabled: enableSymbolicVerifier,
+    PythonExecutable: resolvedVerifierPython,
+    TimeoutMs: verifierTimeoutMs);
+var pythonSandbox = new PythonSandboxRunner(symbolicOptions.PythonExecutable, symbolicOptions.TimeoutMs);
+var symbolicVerifier = new SymbolicVerifierMiddleware(symbolicOptions, pythonSandbox, upstreamClient, upstreamUrl);
 
 builder.Services.AddSingleton(memExStore);
 builder.Services.AddSingleton(memExMetrics);
 builder.Services.AddSingleton(sessionCache);
 builder.Services.AddSingleton(dreamConsolidator);
+builder.Services.AddSingleton(pythonSandbox);
+builder.Services.AddSingleton(symbolicVerifier);
 builder.Services.AddSingleton<IHostedService>(dreamConsolidator);
 
 var app = builder.Build();
@@ -168,6 +188,7 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
 
         ExtractedSessionInfo? sessionInfo = null;
         FrozenRecallResult? recallResult = null;
+        JsonObject? parsedRequestRoot = null;
         bool isStreamingRequest = false;
         byte[] forwardBody = rawBody;
 
@@ -176,6 +197,7 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
             JsonNode? parsed = JsonNode.Parse(rawBody);
             if (parsed is JsonObject root)
             {
+                parsedRequestRoot = root;
                 if (root["stream"] is JsonValue sv && sv.TryGetValue<bool>(out bool streamFlag))
                 {
                     isStreamingRequest = streamFlag;
@@ -214,9 +236,11 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
         {
             CharSet = "utf-8"
         };
+        string? authHeader = null;
         if (ctx.Request.Headers.TryGetValue("Authorization", out var authVal) && !string.IsNullOrWhiteSpace(authVal))
         {
-            upReq.Headers.TryAddWithoutValidation("Authorization", authVal.ToString());
+            authHeader = authVal.ToString();
+            upReq.Headers.TryAddWithoutValidation("Authorization", authHeader);
         }
 
         using HttpResponseMessage upResp = await upstreamClient.SendAsync(
@@ -241,6 +265,7 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
         string toolArgsText = string.Empty;
         List<string> toolNames = [];
         UpstreamTimingsInfo? upstreamTimings = null;
+        SymbolicVerificationResult? symResult = null;
 
         if (isSse)
         {
@@ -248,24 +273,100 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
             await using Stream upStream = await upResp.Content.ReadAsStreamAsync(ctx.RequestAborted).ConfigureAwait(false);
             byte[] buffer = new byte[4096];
             int bytesRead;
-            while ((bytesRead = await upStream.ReadAsync(buffer, ctx.RequestAborted).ConfigureAwait(false)) > 0)
+
+            if (!symbolicVerifier.Enabled)
             {
-                await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, bytesRead), ctx.RequestAborted).ConfigureAwait(false);
-                await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
-                tee.Feed(buffer.AsSpan(0, bytesRead));
+                while ((bytesRead = await upStream.ReadAsync(buffer, ctx.RequestAborted).ConfigureAwait(false)) > 0)
+                {
+                    await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, bytesRead), ctx.RequestAborted).ConfigureAwait(false);
+                    await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
+                    tee.Feed(buffer.AsSpan(0, bytesRead));
+                }
+                tee.FlushPending();
+                assistantText = tee.GetAssistantText();
+                toolNames = tee.GetToolNames();
+                toolArgsText = tee.GetToolArgsText();
+                upstreamTimings = tee.GetTimings();
             }
-            tee.FlushPending();
-            assistantText = tee.GetAssistantText();
-            toolNames = tee.GetToolNames();
-            toolArgsText = tee.GetToolArgsText();
-            upstreamTimings = tee.GetTimings();
+            else
+            {
+                // Stream Turn 1 immediately at full speed; hold ONLY terminal `data: [DONE]` for optional Pattern B+ check.
+                var relay = new SseDoneHoldRelay();
+                while ((bytesRead = await upStream.ReadAsync(buffer, ctx.RequestAborted).ConfigureAwait(false)) > 0)
+                {
+                    await relay.FeedAndForwardAsync(
+                        buffer.AsMemory(0, bytesRead),
+                        ctx.Response.Body,
+                        span => tee.Feed(span),
+                        ctx.RequestAborted).ConfigureAwait(false);
+                }
+                await relay.FlushTrailingAsync(ctx.Response.Body, span => tee.Feed(span), ctx.RequestAborted).ConfigureAwait(false);
+                tee.FlushPending();
+                toolNames = tee.GetToolNames();
+                toolArgsText = tee.GetToolArgsText();
+                upstreamTimings = tee.GetTimings();
+
+                if (upResp.IsSuccessStatusCode && parsedRequestRoot != null && toolNames.Count == 0)
+                {
+                    symResult = await symbolicVerifier.VerifyAsync(
+                        parsedRequestRoot,
+                        relay.RawTurn1Content,
+                        relay.FinishReason,
+                        authHeader,
+                        ctx.RequestAborted).ConfigureAwait(false);
+
+                    if (symResult.Overridden)
+                    {
+                        byte[] corrChunk = SymbolicVerifierMiddleware.BuildSseVerifiedCorrectionChunk(
+                            relay.StreamId,
+                            relay.StreamModel,
+                            symResult.FinalContent);
+                        await ctx.Response.Body.WriteAsync(corrChunk, ctx.RequestAborted).ConfigureAwait(false);
+                        await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
+                    }
+                }
+
+                if (relay.SawDoneMarker)
+                {
+                    await ctx.Response.Body.WriteAsync("data: [DONE]\n\n"u8.ToArray(), ctx.RequestAborted).ConfigureAwait(false);
+                    await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
+                }
+
+                assistantText = symResult?.Overridden == true
+                    ? StreamingToolCallSanitizer.StripReasoningAndToolCallXml(symResult.FinalContent)
+                    : tee.GetAssistantText();
+            }
         }
         else
         {
             byte[] respBytes = await upResp.Content.ReadAsByteArrayAsync(ctx.RequestAborted).ConfigureAwait(false);
+            ExtractNonStreamingAssistant(
+                respBytes,
+                out assistantText,
+                out string rawAssistantContent,
+                out string? finishReason,
+                out toolNames,
+                out toolArgsText,
+                out upstreamTimings);
+
+            if (symbolicVerifier.Enabled && upResp.IsSuccessStatusCode && parsedRequestRoot != null && toolNames.Count == 0)
+            {
+                symResult = await symbolicVerifier.VerifyAsync(
+                    parsedRequestRoot,
+                    rawAssistantContent,
+                    finishReason,
+                    authHeader,
+                    ctx.RequestAborted).ConfigureAwait(false);
+
+                if (symResult.Overridden)
+                {
+                    respBytes = SymbolicVerifierMiddleware.RewriteNonStreamingResponse(respBytes, symResult.FinalContent);
+                    assistantText = StreamingToolCallSanitizer.StripReasoningAndToolCallXml(symResult.FinalContent);
+                }
+            }
+
             await ctx.Response.Body.WriteAsync(respBytes, ctx.RequestAborted).ConfigureAwait(false);
             await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
-            ExtractNonStreamingAssistant(respBytes, out assistantText, out toolNames, out toolArgsText, out upstreamTimings);
         }
 
         // 3. Automatically capture high-signal episodic trace + usefulness telemetry after successful turn
@@ -313,10 +414,11 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
             : string.IsNullOrEmpty(recallResult.FrozenContext) ? (recallResult.CacheHit ? "hit-empty" : "miss-empty")
             : (recallResult.CacheHit ? $"hit({recallResult.FrozenContext.Length}c)" : $"miss({recallResult.FrozenContext.Length}c)");
 
+        string symTag = symResult is { Triggered: true } ? $" sym={symResult.Outcome}" : string.Empty;
         Console.WriteLine(
             $"[memex-gw] req#{reqId} sess={sessShort} turn={sessionInfo?.TurnCount ?? 0} " +
             $"recall={recallTag} stream={(isSse ? 1 : 0)} status={(int)upResp.StatusCode} " +
-            $"dur={sw.ElapsedMilliseconds}ms captured={(captured ? 1 : 0)}");
+            $"dur={sw.ElapsedMilliseconds}ms captured={(captured ? 1 : 0)}{symTag}");
         Console.Out.Flush();
     }
     catch (HttpRequestException ex)
@@ -381,7 +483,8 @@ app.MapGet("/memex/status", () =>
         total_dream_cycles = dreamConsolidator.TotalDreamCycles,
         total_dreams_created = dreamConsolidator.TotalDreamsCreated,
         last_user_activity_utc = dreamConsolidator.LastUserActivityUtc.ToString("O", CultureInfo.InvariantCulture),
-        last_dream_utc = dreamConsolidator.LastDreamUtc?.ToString("O", CultureInfo.InvariantCulture)
+        last_dream_utc = dreamConsolidator.LastDreamUtc?.ToString("O", CultureInfo.InvariantCulture),
+        symbolic_verifier = symbolicVerifier.GetStatusJsonObject()
     }, jsonResponseOpts);
 });
 
@@ -510,7 +613,8 @@ app.MapPost("/memex/dream", async (HttpContext ctx) =>
 
 Console.WriteLine(
     $"[memex-gw] Listening on http://{listenHost}:{listenPort} -> upstream {upstreamUrl} " +
-    $"(Store={memExStore.StorePath}, ActiveMem={memExStore.Engine.Count}, RecallBudget={maxRecallTokens}t, DreamIdle={dreamIdleSec}s)");
+    $"(Store={memExStore.StorePath}, ActiveMem={memExStore.Engine.Count}, RecallBudget={maxRecallTokens}t, " +
+    $"DreamIdle={dreamIdleSec}s, SymVerifier={(enableSymbolicVerifier ? $"on:{pythonSandbox.PythonExecutable}/{verifierTimeoutMs}ms" : "off")})");
 Console.Out.Flush();
 
 app.Run();
@@ -540,11 +644,15 @@ static async Task ProxySimpleGetAsync(HttpContext ctx, HttpClient upstream, stri
 static void ExtractNonStreamingAssistant(
     byte[] respBytes,
     out string assistantText,
+    out string rawAssistantContent,
+    out string? finishReason,
     out List<string> toolNames,
     out string toolArgsText,
     out UpstreamTimingsInfo? timings)
 {
     assistantText = string.Empty;
+    rawAssistantContent = string.Empty;
+    finishReason = null;
     toolNames = [];
     toolArgsText = string.Empty;
     timings = null;
@@ -555,12 +663,17 @@ static void ExtractNonStreamingAssistant(
 
         timings = SseResponseTee.TryExtractTimings(root);
 
-        JsonNode? msg = (root["choices"] is JsonArray choices && choices.Count > 0)
-            ? choices[0]?["message"]
+        JsonNode? choice0 = (root["choices"] is JsonArray choices && choices.Count > 0)
+            ? choices[0]
             : null;
+        if (choice0 == null) return;
+
+        finishReason = choice0["finish_reason"]?.GetValue<string>();
+        JsonNode? msg = choice0["message"];
         if (msg == null) return;
 
         string rawContent = msg["content"]?.GetValue<string>() ?? string.Empty;
+        rawAssistantContent = rawContent;
         var argsSb = new StringBuilder();
         StreamingToolCallSanitizer.ExtractXmlToolCalls(rawContent, toolNames, argsSb);
         assistantText = StreamingToolCallSanitizer.StripReasoningAndToolCallXml(rawContent);

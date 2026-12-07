@@ -2,6 +2,15 @@
 
 All notable changes to `Glacier.MemEx` are documented here.
 
+## [1.4.0] - 2026-12-07
+
+- Added opt-in Pattern B+ cache-preserving, fail-open symbolic verification middleware to `Glacier.MemEx.Gateway` (`SymbolicTrigger`, `PythonSandboxRunner`, `SymbolicVerifierMiddleware`, `SseDoneHoldRelay`) behind `--enable-symbolic-verifier`, `--verifier-python`, and `--verifier-timeout-ms` (default `off`, zero startup/runtime overhead when disabled).
+- Preserved `100%` of Turn-1 GPU KV prefix cache by omitting `# Tools` schemas on all verification follow-ups and always skipping requests that supply client `tools` or return `tool_calls`.
+- Implemented 4-layer pure-CPU Python sandbox isolation (`python -I -S`, `ArgumentList` only, temp-dir cleanup, `Kill(entireProcessTree: true)` on timeout, Linux `RLIMIT_CPU`/`RLIMIT_AS`, static AST audit with dunder-method allowlist, `types.ModuleType` public-only proxies, `sqlite3` `:memory:` + `set_authorizer` + connection/cursor proxies, and closure-armed CPython `sys.addaudithook`).
+- Added `SseDoneHoldRelay` for `stream=true` so Turn-1 tokens stream immediately while holding only `data: [DONE]` to append `\n\n> **[Verified Correction]**\n...` strictly on verified solver overrides.
+- Exposed `symbolic_verifier` telemetry (`enabled`, `python_executable`, `timeout_ms`, `triggered`, `checker_pass`, `verified_overrides`, `fail_open_reverts`) in `GET /memex/status`.
+- Added `38` xUnit tests in `SymbolicVerifierTests` (total suite `129/129` passing in Release) and empirical Release microbenchmarks plus EVO-X1 `UD-Q4_K_XL` Pattern B+ proof results (`43/44 = 97.73%`, `0% R→W`, `-78.1%` Brier, `100%` Turn-1 KV reuse, `+15.64%` amortized overhead).
+
 ## v1.3.1
 
 - Aligned `Glacier.Inference` `1.12.0` and `Glacier.Rag` `1.4.6` dependencies.
