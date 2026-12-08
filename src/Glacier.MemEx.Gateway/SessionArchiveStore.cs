@@ -50,6 +50,9 @@ public sealed class ArchivedTurnRecord
 
     [JsonPropertyName("is_error")]
     public bool IsError { get; set; }
+
+    [JsonPropertyName("tool_call_names")]
+    public Dictionary<string, string>? ToolCallNames { get; set; }
 }
 
 /// <summary>
@@ -80,6 +83,7 @@ public sealed partial class SessionArchiveStore
         public List<int> DocLengths { get; } = [];
         public Dictionary<string, int> DocFreqs { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> DedupKeys { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> ToolCallIdToName { get; } = new(StringComparer.Ordinal);
         public string? LastAssistantSig { get; set; }
         public int MaxEpoch { get; set; } = 1;
         public DateTimeOffset LastUpdatedUtc { get; set; } = DateTimeOffset.UtcNow;
@@ -208,6 +212,28 @@ public sealed partial class SessionArchiveStore
                     string? toolName = msgObj["name"]?.GetValue<string>();
                     string? toolCallId = msgObj["tool_call_id"]?.GetValue<string>();
                     var msgToolNames = new List<string>();
+                    Dictionary<string, string>? msgToolCallNames = null;
+
+                    if (role == "tool")
+                    {
+                        string? trimmedCallId = string.IsNullOrWhiteSpace(toolCallId) ? null : toolCallId.Trim();
+                        if (!string.IsNullOrWhiteSpace(toolName))
+                        {
+                            string trimmedName = toolName.Trim();
+                            toolName = trimmedName;
+                            if (trimmedCallId != null)
+                            {
+                                bucket.ToolCallIdToName[trimmedCallId] = trimmedName;
+                            }
+                        }
+                        else if (trimmedCallId != null &&
+                                 bucket.ToolCallIdToName.TryGetValue(trimmedCallId, out string? mappedToolName) &&
+                                 !string.IsNullOrWhiteSpace(mappedToolName))
+                        {
+                            toolName = mappedToolName;
+                        }
+                    }
+
                     if (!string.IsNullOrWhiteSpace(toolName))
                     {
                         msgToolNames.Add(toolName.Trim());
@@ -223,16 +249,25 @@ public sealed partial class SessionArchiveStore
                     {
                         foreach (JsonNode? tc in toolCalls)
                         {
+                            string? tcId = tc?["id"]?.GetValue<string>();
                             string? fn = tc?["function"]?["name"]?.GetValue<string>();
                             string? fnArgs = tc?["function"]?["arguments"]?.GetValue<string>();
                             if (!string.IsNullOrWhiteSpace(fn))
                             {
-                                if (!msgToolNames.Contains(fn, StringComparer.OrdinalIgnoreCase))
+                                string trimmedFn = fn.Trim();
+                                if (!string.IsNullOrWhiteSpace(tcId))
                                 {
-                                    msgToolNames.Add(fn);
+                                    string trimmedId = tcId.Trim();
+                                    bucket.ToolCallIdToName[trimmedId] = trimmedFn;
+                                    msgToolCallNames ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                                    msgToolCallNames[trimmedId] = trimmedFn;
+                                }
+                                if (!msgToolNames.Contains(trimmedFn, StringComparer.OrdinalIgnoreCase))
+                                {
+                                    msgToolNames.Add(trimmedFn);
                                 }
                                 if (contentSb.Length > 0) contentSb.Append('\n');
-                                contentSb.Append("[tool_call] ").Append(fn);
+                                contentSb.Append("[tool_call] ").Append(trimmedFn);
                                 if (!string.IsNullOrWhiteSpace(fnArgs))
                                 {
                                     contentSb.Append('(').Append(fnArgs).Append(')');
@@ -280,7 +315,8 @@ public sealed partial class SessionArchiveStore
                         toolCallId: toolCallId,
                         content: bounded,
                         contentHash: contentHash,
-                        extraTools: msgToolNames);
+                        extraTools: msgToolNames,
+                        toolCallNames: msgToolCallNames);
 
                     AppendRecordLocked(bucket, record, persist: true);
                     appended++;
@@ -772,10 +808,12 @@ public sealed partial class SessionArchiveStore
         string? toolCallId,
         string content,
         string contentHash,
-        List<string> extraTools)
+        List<string> extraTools,
+        Dictionary<string, string>? toolCallNames = null)
     {
         List<string> filePaths = ExtractFilePaths(content);
-        bool isError = role == "tool" && LooksLikeError(content);
+        string? normalizedToolName = string.IsNullOrWhiteSpace(toolName) ? null : toolName.Trim();
+        bool isError = role == "tool" && LooksLikeError(content, normalizedToolName);
 
         return new ArchivedTurnRecord
         {
@@ -785,13 +823,14 @@ public sealed partial class SessionArchiveStore
             EpochSessionId = epochId12,
             TimestampUtc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             Role = role,
-            ToolName = string.IsNullOrWhiteSpace(toolName) ? null : toolName.Trim(),
+            ToolName = normalizedToolName,
             ToolCallId = string.IsNullOrWhiteSpace(toolCallId) ? null : toolCallId.Trim(),
             Content = content,
             ContentHash = contentHash,
             FilePaths = filePaths,
             ToolNames = extraTools.Distinct(StringComparer.OrdinalIgnoreCase).Take(12).ToList(),
-            IsError = isError
+            IsError = isError,
+            ToolCallNames = toolCallNames is { Count: > 0 } ? toolCallNames : null
         };
     }
 
@@ -902,6 +941,20 @@ public sealed partial class SessionArchiveStore
 
                             string dedupRole = rec.Role == "compaction" ? "user" : rec.Role;
                             bucket.DedupKeys.Add(BuildDedupKey(rec.Epoch, dedupRole, rec.ToolCallId, rec.ContentHash));
+                            if (rec.ToolCallNames != null)
+                            {
+                                foreach (KeyValuePair<string, string> kv in rec.ToolCallNames)
+                                {
+                                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                                    {
+                                        bucket.ToolCallIdToName[kv.Key.Trim()] = kv.Value.Trim();
+                                    }
+                                }
+                            }
+                            if (!string.IsNullOrWhiteSpace(rec.ToolCallId) && !string.IsNullOrWhiteSpace(rec.ToolName))
+                            {
+                                bucket.ToolCallIdToName[rec.ToolCallId.Trim()] = rec.ToolName.Trim();
+                            }
                             AppendRecordLocked(bucket, rec, persist: false);
                         }
                         catch (JsonException)
@@ -1101,10 +1154,44 @@ public sealed partial class SessionArchiveStore
         return paths;
     }
 
-    private static bool LooksLikeError(string text)
+    private static readonly HashSet<string> ReadOnlyInspectionTools = new(StringComparer.OrdinalIgnoreCase)
     {
+        "read", "read_file", "view_file", "glob", "grep", "grep_search",
+        "find_by_name", "list", "list_dir", "ls", "webfetch", "web_fetch",
+        "search_history", "get_turn", "get_session_summary", "list_sessions"
+    };
+
+    internal static bool LooksLikeError(string text, string? toolName = null)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
         string scan = text.Length > 4096 ? text[..4096] : text;
+        bool hasToolName = !string.IsNullOrWhiteSpace(toolName);
+        bool isReadOnlyTool = hasToolName && ReadOnlyInspectionTools.Contains(toolName!.Trim());
+
+        if (isReadOnlyTool || (!hasToolName && LooksLikeFileReadOutput(scan)))
+        {
+            return ReadOnlyToolFailureRegex().IsMatch(scan);
+        }
+
         return ErrorRegex().IsMatch(scan);
+    }
+
+    private static bool LooksLikeFileReadOutput(string text)
+    {
+        ReadOnlySpan<char> trimmed = text.AsSpan().TrimStart();
+        if (trimmed.StartsWith("Read file ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("<file>", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("<path>", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("Showing lines ", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return NumberedCodeLineRegex().IsMatch(text.Length > 256 ? text[..256] : text);
     }
 
     private static string BuildDedupKey(int epoch, string role, string? toolCallId, string contentHash)
@@ -1145,4 +1232,10 @@ public sealed partial class SessionArchiveStore
 
     [GeneratedRegex(@"(?:\berror\s+[A-Z]{2,3}\d{4}\b|\bException\b|\bTraceback\b|\bBuild\s+FAILED\b|\bFailed!\s*-|\bFailed:\s*[1-9]\d*\b|\b[1-9]\d*\s+failed\b|\[FAIL\]|exit\s+(?:code|status):?\s*[1-9]|not\s+found\s+in\s+file|oldString\s+not\s+found|permission\s+denied|\bERROR:|\bFATAL:)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex ErrorRegex();
+
+    [GeneratedRegex(@"^\s*(?:Error:|FATAL:|Failed\s+to\s+(?:read|open|fetch|list|glob|grep)|File\s+not\s+found|Directory\s+not\s+found|No\s+such\s+file|Permission\s+denied|Access\s+to\s+the\s+path\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex ReadOnlyToolFailureRegex();
+
+    [GeneratedRegex(@"^\s*(?:\d{1,6}(?::\s|\|))", RegexOptions.Compiled)]
+    private static partial Regex NumberedCodeLineRegex();
 }

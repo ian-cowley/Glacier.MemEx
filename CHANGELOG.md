@@ -2,6 +2,11 @@
 
 All notable changes to `Glacier.MemEx` are documented here.
 
+## [1.5.1] - 2026-12-07
+
+- **Session Archive `tool_name` Resolution (`SessionArchiveStore`):** Added per-session `ToolCallIdToName` mapping (populated from `assistant.tool_calls` before dedup and persisted/rehydrated cleanly across `.jsonl` reloads) so nameless OpenAI `role:"tool"` turns resolve their real `tool_name`, restoring `search_history(tool_filter=...)`.
+- **BOM-Free UTF-8 JSONL & Accurate `is_error` Classification (`SessionArchiveStore`):** Emits BOM-free UTF-8 JSONL lines, avoids false positives on `"Failed: 0"` / `"0 failed"`, detects `"Exit code: 1"`, and suppresses generic code keyword hits (`Exception`, `ERROR:`) inside read-only inspection tool outputs (`read`, `glob`, `grep`, `list`, `webfetch`) while preserving detection of explicit read failures and non-read tool errors (`150/150` Release tests PASS).
+
 ## [1.5.0] - 2026-12-07
 
 - Added out-of-band lossless per-session JSONL archiver (`SessionArchiveStore`) to `Glacier.MemEx.Gateway`, saving delta-deduped user/tool/assistant turns (up to `64 KB`/msg with extracted file paths, tool names, error flags, and compaction epochs) under `<store_dir>/sessions/<root_id_12>.jsonl` without mutating active prompts.

@@ -617,6 +617,263 @@ public sealed class InfiniteHorizonGatewayTests : IDisposable
         Assert.Contains("Errors: 3", errSummary);
     }
 
+    [Fact]
+    public void SessionArchiveStore_ResolvesToolNameFromToolCallId_AcrossTurnsAndReload_AndSupportsToolFilter()
+    {
+        var archive = new SessionArchiveStore(_storePath);
+        const string rootKey = "toolmap123456789";
+
+        // Turn 1: streamed assistant turn invokes 'shell' (OpenCode will echo id=call_sh_1 on Turn 2)
+        archive.ArchiveExchange(
+            rootSessionKey: rootKey,
+            epochSessionKey: rootKey,
+            epoch: 1,
+            requestMessages: new JsonArray
+            {
+                new JsonObject { ["role"] = "user", ["content"] = "Run Release build for Glacier.MemEx" }
+            },
+            assistantText: "Running dotnet build.",
+            assistantToolNames: ["shell"],
+            assistantToolArgs: "{\"command\":\"dotnet build -c Release\"}");
+
+        // Turn 2: OpenCode echoes assistant tool_calls (skipped by LastAssistantSig) + role:"tool" WITHOUT "name"
+        archive.ArchiveExchange(
+            rootSessionKey: rootKey,
+            epochSessionKey: rootKey,
+            epoch: 1,
+            requestMessages: new JsonArray
+            {
+                new JsonObject { ["role"] = "user", ["content"] = "Run Release build for Glacier.MemEx" },
+                new JsonObject
+                {
+                    ["role"] = "assistant",
+                    ["content"] = "Running dotnet build.",
+                    ["tool_calls"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "call_sh_1",
+                            ["type"] = "function",
+                            ["function"] = new JsonObject
+                            {
+                                ["name"] = "shell",
+                                ["arguments"] = "{\"command\":\"dotnet build -c Release\"}"
+                            }
+                        }
+                    }
+                },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = "call_sh_1",
+                    ["content"] = "src/Gateway.cs(42,10): error CS1501: UniqueCompileMarker77\nBuild FAILED.\nExit code: 1"
+                }
+            },
+            assistantText: "Build failed with CS1501.",
+            assistantToolNames: [],
+            assistantToolArgs: null);
+
+        // Turn 3: Archive an assistant tool_call (not skipped) whose matching tool result arrives ONLY after reload
+        archive.ArchiveExchange(
+            rootSessionKey: rootKey,
+            epochSessionKey: rootKey,
+            epoch: 1,
+            requestMessages: new JsonArray
+            {
+                new JsonObject
+                {
+                    ["role"] = "assistant",
+                    ["content"] = "Checking another build target.",
+                    ["tool_calls"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "call_sh_after_reload",
+                            ["type"] = "function",
+                            ["function"] = new JsonObject
+                            {
+                                ["name"] = "shell",
+                                ["arguments"] = "{\"command\":\"dotnet test\"}"
+                            }
+                        }
+                    }
+                }
+            },
+            assistantText: string.Empty,
+            assistantToolNames: [],
+            assistantToolArgs: null);
+
+        // Search by toolFilter="shell" MUST match the nameless OpenAI role:"tool" turn!
+        string liveSearch = archive.SearchHistory("UniqueCompileMarker77", sessionId: rootKey, topK: 5, toolFilter: "shell");
+        Assert.Contains("tool/shell [ERR]", liveSearch);
+        Assert.Contains("UniqueCompileMarker77", liveSearch);
+
+        // Reload from disk and verify BOTH existing resolved tool_name AND rehydrated tool_call_id map
+        var reloaded = new SessionArchiveStore(_storePath);
+        string reloadedSearch = reloaded.SearchHistory("UniqueCompileMarker77", sessionId: rootKey, topK: 5, toolFilter: "shell");
+        Assert.Contains("tool/shell [ERR]", reloadedSearch);
+
+        reloaded.ArchiveExchange(
+            rootSessionKey: rootKey,
+            epochSessionKey: rootKey,
+            epoch: 1,
+            requestMessages: new JsonArray
+            {
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = "call_sh_after_reload",
+                    ["content"] = "Passed! - Failed: 0, Passed: 42, PostReloadShellToken99"
+                }
+            },
+            assistantText: "All tests green.",
+            assistantToolNames: [],
+            assistantToolArgs: null);
+
+        string postReloadSearch = reloaded.SearchHistory("PostReloadShellToken99", sessionId: rootKey, topK: 5, toolFilter: "shell");
+        Assert.Contains("tool/shell", postReloadSearch);
+        Assert.DoesNotContain("[ERR]", postReloadSearch);
+    }
+
+    [Fact]
+    public void SessionArchiveStore_ErrorHeuristic_SkipsReadOnlyCodeInspectionOutputs_AndFlagsRealToolErrors()
+    {
+        var archive = new SessionArchiveStore(_storePath);
+        const string rootKey = "roerr12345678900";
+
+        // 1. Read-only tool outputs containing Exception / ERROR: code keywords MUST NOT flag is_error
+        archive.ArchiveExchange(
+            rootSessionKey: rootKey,
+            epochSessionKey: rootKey,
+            epoch: 1,
+            requestMessages: new JsonArray
+            {
+                new JsonObject { ["role"] = "user", ["content"] = "Inspect exception handlers across repo" },
+                new JsonObject
+                {
+                    ["role"] = "assistant",
+                    ["content"] = "Reading files.",
+                    ["tool_calls"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "tc_read_1",
+                            ["type"] = "function",
+                            ["function"] = new JsonObject { ["name"] = "read", ["arguments"] = "{\"path\":\"Service.cs\"}" }
+                        },
+                        new JsonObject
+                        {
+                            ["id"] = "tc_glob_1",
+                            ["type"] = "function",
+                            ["function"] = new JsonObject { ["name"] = "glob", ["arguments"] = "{\"pattern\":\"*Exception*.cs\"}" }
+                        },
+                        new JsonObject
+                        {
+                            ["id"] = "tc_grep_1",
+                            ["type"] = "function",
+                            ["function"] = new JsonObject { ["name"] = "grep", ["arguments"] = "{\"pattern\":\"ERROR:\"}" }
+                        }
+                    }
+                },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = "tc_read_1",
+                    ["content"] = "Read file Service.cs, lines 1-40\n12: catch (NullReferenceException ex)\n13: { logger.Log(\"ERROR: fallback\"); }"
+                },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = "tc_glob_1",
+                    ["content"] = "src/Errors/NullReferenceExceptionHelper.cs\nsrc/Errors/FatalErrorHandler.cs"
+                },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = "tc_grep_1",
+                    ["content"] = "src/Parser.cs:88: // ERROR: malformed header throws InvalidOperationException"
+                },
+                // Even if tool_name is unknown/unmapped, Read file / <file> prefix must not false-positive
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = "tc_unmapped_read",
+                    ["content"] = "<file>\n1: throw new Exception(\"ERROR: boom\");\n</file>"
+                }
+            },
+            assistantText: "Finished read-only inspection.",
+            assistantToolNames: [],
+            assistantToolArgs: null);
+
+        string cleanSummary = archive.GetSessionSummary(rootKey);
+        Assert.Contains("Errors: 0", cleanSummary);
+
+        // 2. Real shell, edit, and read-not-found errors MUST flag is_error=true
+        archive.ArchiveExchange(
+            rootSessionKey: rootKey,
+            epochSessionKey: rootKey,
+            epoch: 1,
+            requestMessages: new JsonArray
+            {
+                new JsonObject
+                {
+                    ["role"] = "assistant",
+                    ["content"] = "Editing and building.",
+                    ["tool_calls"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "tc_shell_err",
+                            ["type"] = "function",
+                            ["function"] = new JsonObject { ["name"] = "shell", ["arguments"] = "{\"command\":\"dotnet build\"}" }
+                        },
+                        new JsonObject
+                        {
+                            ["id"] = "tc_edit_err",
+                            ["type"] = "function",
+                            ["function"] = new JsonObject { ["name"] = "edit", ["arguments"] = "{\"file\":\"Service.cs\"}" }
+                        },
+                        new JsonObject
+                        {
+                            ["id"] = "tc_read_err",
+                            ["type"] = "function",
+                            ["function"] = new JsonObject { ["name"] = "read", ["arguments"] = "{\"path\":\"Missing.cs\"}" }
+                        }
+                    }
+                },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = "tc_shell_err",
+                    ["content"] = "Build FAILED.\nService.cs(10,5): error CS0103: The name 'foo' does not exist\nExit code: 1"
+                },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = "tc_edit_err",
+                    ["content"] = "Error: oldString not found in file Service.cs"
+                },
+                new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = "tc_read_err",
+                    ["content"] = "Error: File not found: Missing.cs"
+                }
+            },
+            assistantText: "Encountered 3 genuine tool errors.",
+            assistantToolNames: [],
+            assistantToolArgs: null);
+
+        string errSummary = archive.GetSessionSummary(rootKey);
+        Assert.Contains("Errors: 3", errSummary);
+
+        // 3. Regression: numbered first line from explicit non-read-only tool ('shell') MUST still flag is_error=true
+        Assert.True(SessionArchiveStore.LooksLikeError("1: Running tests\nBuild FAILED.\nExit code: 1", "shell"));
+        Assert.True(SessionArchiveStore.LooksLikeError("1| dotnet test\nFailed! - Failed: 1", "bash"));
+        Assert.False(SessionArchiveStore.LooksLikeError("1: catch (NullReferenceException ex) { }", "read"));
+        Assert.False(SessionArchiveStore.LooksLikeError("1: catch (NullReferenceException ex) { }", null));
+    }
+
     private static JsonArray BuildMessages(string systemPrompt, params (string Role, string Content)[] turns)
     {
         var arr = new JsonArray
