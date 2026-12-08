@@ -11,8 +11,8 @@
     
     <!-- Package Metadata -->
     <PackageId>Glacier.MemEx</PackageId>
-    <Version>1.5.1</Version>
-    <PackageReleaseNotes>v1.5.0: Added Infinite-Horizon lossless out-of-band session archive (SessionArchiveStore), safe compaction epoch linking with frozen recall reuse, and zero-dependency Streamable-HTTP MCP server (POST /mcp) on Glacier.MemEx.Gateway.</PackageReleaseNotes>
+    <Version>1.5.2</Version>
+    <PackageReleaseNotes>v1.5.2: Aligned Glacier.Bundle 1.1.3, Glacier.Rag 1.4.7, and Glacier.Vector 1.5.0 dependencies.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier Software</Company>
     <Product>Glacier .NET 10 Ecosystem</Product>
