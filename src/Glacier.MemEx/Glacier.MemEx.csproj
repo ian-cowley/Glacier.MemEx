@@ -11,8 +11,8 @@
     
     <!-- Package Metadata -->
     <PackageId>Glacier.MemEx</PackageId>
-    <Version>1.6.0</Version>
-    <PackageReleaseNotes>v1.6.0: Added SurprisalNoveltyScorer, MemExEngine.RankConsolidationByInformationGain, Gateway novelty-gated DreamConsolidator (with --enable-novelty-gating and --dream-min-gain CLI flags), and aligned Glacier.Bundle 1.2.0.</PackageReleaseNotes>
+    <Version>1.6.1</Version>
+    <PackageReleaseNotes>v1.6.1: Aligned Glacier.Inference 1.13.1 and Glacier.Rag 1.5.1 dependencies.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier Software</Company>
     <Product>Glacier .NET 10 Ecosystem</Product>
