@@ -22,6 +22,8 @@ string? embeddingEndpoint = null;
 bool enableSymbolicVerifier = false;
 string? verifierPythonPath = null;
 int verifierTimeoutMs = 3000;
+bool enableNoveltyGating = false;
+double dreamMinGain = 0.45;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -36,6 +38,8 @@ for (int i = 0; i < args.Length; i++)
     else if (a == "--enable-symbolic-verifier") enableSymbolicVerifier = true;
     else if (a == "--verifier-python" && i + 1 < args.Length) verifierPythonPath = args[++i];
     else if (a == "--verifier-timeout-ms" && i + 1 < args.Length && int.TryParse(args[++i], out int vt) && vt > 0) verifierTimeoutMs = vt;
+    else if (a == "--enable-novelty-gating") enableNoveltyGating = true;
+    else if (a == "--dream-min-gain" && i + 1 < args.Length && double.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out double dmg) && double.IsFinite(dmg) && dmg >= 0.0) dreamMinGain = dmg;
     else if (a is "-h" or "--help")
     {
         Console.WriteLine("Glacier.MemEx.Gateway — Transparent Memory & Idle Sleep Consolidation Gateway");
@@ -49,6 +53,8 @@ for (int i = 0; i < args.Length; i++)
         Console.WriteLine("  --enable-symbolic-verifier   Enable Pattern B+ cache-preserving fenced-Python fail-open verifier (default: off)");
         Console.WriteLine("  --verifier-python <path>     Python 3 executable for symbolic sandbox (default: auto-detect python3/python)");
         Console.WriteLine("  --verifier-timeout-ms <ms>   Per-execution sandbox timeout in milliseconds (default: 3000)");
+        Console.WriteLine("  --enable-novelty-gating      Filter near-duplicate turns on capture via MDL surprisal novelty (default: off)");
+        Console.WriteLine("  --dream-min-gain <ratio>     Minimum MDL compression-gain ratio for Sleep Consolidation (default: 0.45; 0 disables)");
         return;
     }
 }
@@ -111,7 +117,7 @@ builder.WebHost.ConfigureKestrel(kestrel =>
     }
 });
 
-var memExStore = new MemExStore(storePath, maxRecallTokens, embeddingEndpoint);
+var memExStore = new MemExStore(storePath, maxRecallTokens, embeddingEndpoint, enableNoveltyGating, dreamMinGain);
 var memExMetrics = new MemExMetrics(storePath, memExStore);
 var sessionCache = new SessionMemoryCache(capacity: 64);
 var sessionArchive = new SessionArchiveStore(storePath, memExStore);

@@ -16,6 +16,9 @@ public sealed class EpisodicTrace
     private int _tokenCount;
     private int _hasExplicitTokenCount;
     private int _formattedOverheadTokens;
+    private long _noveltyBitsPerByteBits;
+    private long _compressionGainRatioBits;
+    private int _noveltyState; // 0 = unscored, 1 = scored (not novel), 2 = scored (novel)
 
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public string Content { get; init; } = "";
@@ -67,6 +70,33 @@ public sealed class EpisodicTrace
     }
     public float BaseImportance { get; init; } = 1.0f;
     public Dictionary<string, string> Metadata { get; init; } = [];
+
+    /// <summary>
+    /// True once MDL surprisal novelty has been evaluated for this trace.
+    /// </summary>
+    public bool HasNoveltyScore => Volatile.Read(ref _noveltyState) != 0;
+
+    /// <summary>
+    /// Conditional surprisal in bits per UTF-8 byte at ingestion time (when novelty scoring is enabled).
+    /// </summary>
+    public double NoveltyBitsPerByte => BitConverter.Int64BitsToDouble(Volatile.Read(ref _noveltyBitsPerByteBits));
+
+    /// <summary>
+    /// Ratio of conditional surprisal to unconditional surprisal (<c>0.0</c> = exact duplicate, <c>~1.0</c> = genuinely novel).
+    /// </summary>
+    public double CompressionGainRatio => BitConverter.Int64BitsToDouble(Volatile.Read(ref _compressionGainRatioBits));
+
+    /// <summary>
+    /// True when this trace passed the novelty threshold (or when novelty scoring has not been run).
+    /// </summary>
+    public bool IsNovel => Volatile.Read(ref _noveltyState) != 1;
+
+    internal void SetNoveltyScore(double bitsPerByte, double compressionGainRatio, bool isNovel)
+    {
+        Volatile.Write(ref _noveltyBitsPerByteBits, BitConverter.DoubleToInt64Bits(bitsPerByte));
+        Volatile.Write(ref _compressionGainRatioBits, BitConverter.DoubleToInt64Bits(compressionGainRatio));
+        Volatile.Write(ref _noveltyState, isNovel ? 2 : 1);
+    }
 
     internal bool HasExplicitTokenCount => Volatile.Read(ref _hasExplicitTokenCount) != 0;
 
@@ -148,6 +178,34 @@ public sealed class MemExOptions
     public TimeSpan? ProbeTimeout { get; init; }
     public TimeSpan? ProbeCacheTtl { get; init; }
     public TimeSpan? EmbeddingTimeout { get; init; }
+
+    /// <summary>
+    /// Optional pluggable surprisal scorer (e.g. neural scorer from Glacier.Inference).
+    /// Defaults to <see cref="AdaptiveMarkovSurprisalScorer.Default"/>.
+    /// </summary>
+    public ITokenSurprisalScorer? SurprisalScorer { get; init; }
+
+    /// <summary>
+    /// When true, <see cref="MemExEngine.StoreTrace"/> and <see cref="MemExEngine.StoreTraceAsync"/>
+    /// automatically compute MDL conditional surprisal novelty against existing traces.
+    /// </summary>
+    public bool EnableSurprisalNoveltyScoring { get; init; } = false;
+
+    /// <summary>
+    /// Minimum conditional-to-unconditional compression ratio required to flag a trace as novel.
+    /// </summary>
+    public double NoveltyCompressionGainThreshold { get; init; } = 0.45;
+
+    /// <summary>
+    /// Minimum conditional surprisal (bits per UTF-8 byte) required to flag a trace as novel.
+    /// </summary>
+    public double NoveltyMinBitsPerByte { get; init; } = 1.8;
+
+    /// <summary>
+    /// Optional additive activation weight for novelty (<see cref="EpisodicTrace.CompressionGainRatio"/>)
+    /// during <see cref="MemExEngine.Query"/> recall ranking. Defaults to <c>0.0f</c> (disabled).
+    /// </summary>
+    public float WeightNovelty { get; init; } = 0.0f;
 }
 
 public sealed class MemoryQueryResult

@@ -131,7 +131,7 @@ public sealed class DreamConsolidator : BackgroundService
         var sw = Stopwatch.StartNew();
         try
         {
-            IReadOnlyList<StoredMemoryRecord> candidates = _store.GetUnconsolidatedCandidates(maxCount: 32);
+            IReadOnlyList<StoredMemoryRecord> candidates = _store.GetUnconsolidatedCandidatesByInformationGain(maxCount: 32);
             int minNeeded = manualTrigger ? 1 : 2;
             if (candidates.Count < minNeeded)
             {
