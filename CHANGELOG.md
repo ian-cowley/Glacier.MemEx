@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.MemEx` are documented here.
 
+## [1.6.1] - 2026-12-09
+
+- Aligned `Glacier.Inference` (`1.13.1`) and `Glacier.Rag` (`1.5.1`) package dependencies.
+
 ## [1.6.0] - 2026-12-09
 
 - **Surprisal Novelty & Information-Gain Consolidation (`SurprisalNoveltyScorer`, `MemExEngine`):** Added `SurprisalNoveltyScorer` and `MemExEngine.RankConsolidationByInformationGain` using `Glacier.Bundle 1.2.0` (`AdaptiveMarkovSurprisalScorer`).
