@@ -9,6 +9,7 @@ using Glacier.Bundle.Budgeting;
 using Glacier.MemEx;
 using Glacier.MemEx.Budgeting;
 using Glacier.MemEx.Models;
+using Glacier.MemEx.Recall;
 using Glacier.Rag.Embeddings;
 
 namespace Glacier.MemEx.Gateway;
@@ -117,6 +118,8 @@ public sealed partial class MemExStore : IDisposable
 
     private readonly string _storePath;
     private readonly int _defaultMaxRecallTokens;
+    private readonly bool _enableNoveltyGating;
+    private readonly double _minConsolidationCompressionGain;
     private readonly object _sync = new();
     private readonly List<StoredMemoryRecord> _records = [];
     private readonly Dictionary<string, StoredMemoryRecord> _recordById = new(StringComparer.Ordinal);
@@ -128,10 +131,23 @@ public sealed partial class MemExStore : IDisposable
 
     public string StorePath => _storePath;
 
-    public MemExStore(string storePath, int defaultMaxRecallTokens = 350, string? embeddingEndpoint = null)
+    public bool EnableNoveltyGating => _enableNoveltyGating;
+
+    public double MinConsolidationCompressionGain => _minConsolidationCompressionGain;
+
+    public MemExStore(
+        string storePath,
+        int defaultMaxRecallTokens = 350,
+        string? embeddingEndpoint = null,
+        bool enableNoveltyGating = false,
+        double minConsolidationCompressionGain = 0.45)
     {
         _storePath = Path.GetFullPath(storePath);
         _defaultMaxRecallTokens = Math.Clamp(defaultMaxRecallTokens, 64, 2048);
+        _enableNoveltyGating = enableNoveltyGating;
+        _minConsolidationCompressionGain = double.IsFinite(minConsolidationCompressionGain)
+            ? Math.Clamp(minConsolidationCompressionGain, 0.0, 1.5)
+            : 0.45;
 
         bool useRemoteEmb = !string.IsNullOrWhiteSpace(embeddingEndpoint);
         Engine = new MemExEngine(new MemExOptions
@@ -145,7 +161,9 @@ public sealed partial class MemExStore : IDisposable
             WeightVector = 0.40f,
             WeightGraph = 0.20f,
             WeightImportance = 0.15f,
-            FoldDeepSubtrees = false
+            FoldDeepSubtrees = false,
+            EnableSurprisalNoveltyScoring = _enableNoveltyGating,
+            NoveltyCompressionGainThreshold = _minConsolidationCompressionGain
         });
 
         LoadFromDisk();
@@ -517,6 +535,19 @@ public sealed partial class MemExStore : IDisposable
         }
 
         string content = sb.ToString();
+        if (_enableNoveltyGating && Engine.Count > 0)
+        {
+            NoveltyScoreResult novelty = Engine.EvaluateNovelty(new EpisodicTrace
+            {
+                Id = "capture-preview",
+                Content = content
+            });
+            if (!novelty.IsNovel)
+            {
+                return null;
+            }
+        }
+
         var entities = ExtractEntities(userClean + " " + assistantClean + " " + turn.RecentToolSummary);
         foreach (string tool in turn.ToolNames.Take(4))
         {
@@ -629,6 +660,63 @@ public sealed partial class MemExStore : IDisposable
                     {
                         result.Add(rec);
                     }
+                }
+            }
+
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// Selects unconsolidated raw episodic traces for Sleep Consolidation using MDL marginal
+    /// information gain (<see cref="MemExEngine.RankConsolidationByInformationGain"/>), conditioning
+    /// on existing consolidated <c>dream</c> traces as background so already-known rules and
+    /// near-duplicate boilerplate turns are filtered before dreaming.
+    /// </summary>
+    public IReadOnlyList<StoredMemoryRecord> GetUnconsolidatedCandidatesByInformationGain(
+        int maxCount = 32,
+        double? minCompressionGainRatio = null)
+    {
+        if (maxCount <= 0)
+        {
+            return [];
+        }
+
+        double effectiveMinGain = minCompressionGainRatio ?? _minConsolidationCompressionGain;
+
+        List<EpisodicTrace> existingDreamTraces;
+        lock (_sync)
+        {
+            existingDreamTraces = new List<EpisodicTrace>();
+            for (int i = 0; i < _records.Count; i++)
+            {
+                StoredMemoryRecord rec = _records[i];
+                if (string.Equals(rec.Kind, "dream", StringComparison.OrdinalIgnoreCase))
+                {
+                    existingDreamTraces.Add(ToEpisodicTrace(rec));
+                }
+            }
+        }
+
+        // Use MemExEngine's ACT-R + greedy submodular MDL information-gain ranking conditioned on existing dreams.
+        IReadOnlyList<RankedConsolidationCandidate> ranked = Engine.RankConsolidationByInformationGain(
+            maxCount: Math.Max(maxCount * 2, 64),
+            minCompressionGainRatio: effectiveMinGain > 0.0 ? effectiveMinGain : null,
+            existingBackground: existingDreamTraces);
+
+        lock (_sync)
+        {
+            var result = new List<StoredMemoryRecord>(Math.Min(maxCount, ranked.Count));
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < ranked.Count && result.Count < maxCount; i++)
+            {
+                string id = ranked[i].Trace.Id;
+                if (_recordById.TryGetValue(id, out StoredMemoryRecord? rec) &&
+                    !string.Equals(rec.Kind, "dream", StringComparison.OrdinalIgnoreCase) &&
+                    !rec.Consolidated &&
+                    seen.Add(rec.Id))
+                {
+                    result.Add(rec);
                 }
             }
 

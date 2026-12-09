@@ -2,6 +2,11 @@
 
 All notable changes to `Glacier.MemEx` are documented here.
 
+## [1.6.0] - 2026-12-09
+
+- **Surprisal Novelty & Information-Gain Consolidation (`SurprisalNoveltyScorer`, `MemExEngine`):** Added `SurprisalNoveltyScorer` and `MemExEngine.RankConsolidationByInformationGain` using `Glacier.Bundle 1.2.0` (`AdaptiveMarkovSurprisalScorer`).
+- **Novelty-Gated Sleep Consolidation (`Glacier.MemEx.Gateway`):** Wired `GetUnconsolidatedCandidatesByInformationGain` into `DreamConsolidator.RunDreamCycleAsync` (passing existing `Dream` traces as background to suppress duplicate rules), plus opt-in `--enable-novelty-gating` and `--dream-min-gain` CLI flags.
+
 ## [1.5.1] - 2026-12-07
 
 - **Session Archive `tool_name` Resolution (`SessionArchiveStore`):** Added per-session `ToolCallIdToName` mapping (populated from `assistant.tool_calls` before dedup and persisted/rehydrated cleanly across `.jsonl` reloads) so nameless OpenAI `role:"tool"` turns resolve their real `tool_name`, restoring `search_history(tool_filter=...)`.

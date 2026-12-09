@@ -25,6 +25,7 @@ public sealed class MemExEngine : IDisposable
     private readonly ConcurrentDictionary<string, EpisodicTrace> _traces = new(StringComparer.Ordinal);
     private readonly MemExOptions _options;
     private readonly ITokenEstimator _tokenEstimator;
+    private readonly SurprisalNoveltyScorer _noveltyScorer;
     private readonly SemaphoreSlim _initGate = new(1, 1);
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly object _fallbackLock = new();
@@ -45,6 +46,10 @@ public sealed class MemExEngine : IDisposable
     {
         _options = options ?? new MemExOptions();
         _tokenEstimator = _options.TokenEstimator ?? new HeuristicTokenEstimator();
+        _noveltyScorer = new SurprisalNoveltyScorer(
+            _options.SurprisalScorer,
+            _options.NoveltyCompressionGainThreshold,
+            _options.NoveltyMinBitsPerByte);
 
         if (_options.FallbackHashDimensions <= 0 || _options.FallbackHashDimensions % 8 != 0)
         {
@@ -88,6 +93,19 @@ public sealed class MemExEngine : IDisposable
 
     public int Count => _traces.Count;
 
+    public SurprisalNoveltyScorer NoveltyScorer => _noveltyScorer;
+
+    /// <summary>
+    /// Evaluates the Minimum Description Length (MDL) conditional novelty of <paramref name="candidate"/>
+    /// against currently stored traces without mutating engine state.
+    /// </summary>
+    public NoveltyScoreResult EvaluateNovelty(EpisodicTrace candidate)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ArgumentNullException.ThrowIfNull(candidate);
+        return _noveltyScorer.ScoreNovelty(candidate, _traces.Values);
+    }
+
     public int? ActiveEmbeddingDimensions
     {
         get
@@ -118,6 +136,7 @@ public sealed class MemExEngine : IDisposable
         ArgumentNullException.ThrowIfNull(trace);
 
         EnsureTokenCount(trace);
+        EvaluateNoveltyIfEnabled(trace);
 
         float[]? existing = trace.Embedding;
         if ((existing == null || existing.Length == 0) &&
@@ -147,6 +166,7 @@ public sealed class MemExEngine : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
 
         EnsureTokenCount(trace);
+        EvaluateNoveltyIfEnabled(trace);
 
         float[]? existing = trace.Embedding;
         if ((existing == null || existing.Length == 0) &&
@@ -366,12 +386,18 @@ public sealed class MemExEngine : IDisposable
                 // D) Base importance
                 double importance = Math.Clamp(trace.BaseImportance, 0.1f, 5.0f);
 
+                // E) Optional additive surprisal novelty signal
+                double noveltyBoost = (_options.WeightNovelty != 0.0f && trace.HasNoveltyScore)
+                    ? _options.WeightNovelty * Math.Clamp(trace.CompressionGainRatio, 0.0, 1.0)
+                    : 0.0;
+
                 // Composite Activation: A_i(t)
                 double activation =
                     (_options.WeightDecay * recency) +
                     (_options.WeightVector * normVec) +
                     (_options.WeightGraph * graphScore) +
-                    (_options.WeightImportance * (importance / 5.0));
+                    (_options.WeightImportance * (importance / 5.0)) +
+                    noveltyBoost;
 
                 // Utility u_i = exp(A_i(t))
                 utilities[i] = Math.Exp(activation);
@@ -453,6 +479,17 @@ public sealed class MemExEngine : IDisposable
         }
 
         trace.FormattedOverheadTokens = BreadcrumbTreeFolder.EstimateTraceOverheadTokens(trace, _tokenEstimator);
+    }
+
+    private void EvaluateNoveltyIfEnabled(EpisodicTrace trace)
+    {
+        if (!_options.EnableSurprisalNoveltyScoring || string.IsNullOrWhiteSpace(trace.Content))
+        {
+            return;
+        }
+
+        NoveltyScoreResult result = _noveltyScorer.ScoreNovelty(trace, _traces.Values);
+        trace.SetNoveltyScore(result.BitsPerByte, result.CompressionGainRatio, result.IsNovel);
     }
 
     private void StoreTraceWithTopologyUpdate(EpisodicTrace trace)
@@ -1071,6 +1108,33 @@ public sealed class MemExEngine : IDisposable
         {
             ArrayPool<(EpisodicTrace Item, double Score)>.Shared.Return(heapBuf, clearArray: true);
         }
+    }
+
+    /// <summary>
+    /// Exports and re-ranks Sleep Consolidation candidates by greedy submodular MDL information gain,
+    /// pruning near-duplicate boilerplate while retaining high-information architectural facts and rules.
+    /// </summary>
+    public IReadOnlyList<RankedConsolidationCandidate> RankConsolidationByInformationGain(
+        int maxCount = 64,
+        int minAccessCount = 0,
+        double? minCompressionGainRatio = null,
+        IEnumerable<EpisodicTrace>? existingBackground = null,
+        long? currentTimestampUs = null)
+    {
+        if (maxCount <= 0) throw new ArgumentOutOfRangeException(nameof(maxCount));
+        if (minAccessCount < 0) throw new ArgumentOutOfRangeException(nameof(minAccessCount));
+
+        int candidatePoolSize = Math.Max(maxCount * 3, 128);
+        IReadOnlyList<EpisodicTrace> candidates = ExportConsolidationCandidates(
+            maxCount: candidatePoolSize,
+            minAccessCount: minAccessCount,
+            currentTimestampUs: currentTimestampUs);
+
+        return _noveltyScorer.RankByInformationGain(
+            candidates,
+            existingBackground: existingBackground,
+            minCompressionGainRatio: minCompressionGainRatio,
+            maxCount: maxCount);
     }
 
     /// <summary>
