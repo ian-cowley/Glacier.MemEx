@@ -1,11 +1,14 @@
+![Glacier.MemEx Banner](assets/banner.jpg)
+
 # Glacier.MemEx
 
 [![NuGet CI](https://github.com/ian-cowley/Glacier.MemEx/actions/workflows/publish-nuget.yml/badge.svg)](https://github.com/ian-cowley/Glacier.MemEx/actions/workflows/publish-nuget.yml)
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)
+![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)
+![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)
 ![NativeAOT](https://img.shields.io/badge/NativeAOT-Compatible-brightgreen.svg)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.MemEx` is an in-process episodic memory engine for .NET 10 AI agents. It stores interaction traces in memory and selects the highest-value context within a strict token budget by combining temporal decay, binary + FP32 vector recall, entity graph spreading activation, and 0/1 knapsack prompt packing.
+`Glacier.MemEx` is an in-process episodic memory engine for .NET 10+ AI agents. It stores interaction traces in memory and selects the highest-value context within a strict token budget by combining temporal decay, binary + FP32 vector recall, entity graph spreading activation, and 0/1 knapsack prompt packing.
 
 ---
 
