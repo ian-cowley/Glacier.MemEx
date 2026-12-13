@@ -93,11 +93,52 @@ Static helper in `Glacier.MemEx` for normalizing streamed LLM output before epis
 
 ### `Glacier.MemEx.Gateway` (`MemExStore`, `SseResponseTee`, `DreamConsolidator`)
 
-Run `src/Glacier.MemEx.Gateway` as an OpenAI-compatible HTTP proxy in front of an upstream LLM server (`--host`, `--port`, `--upstream`, `--store`, `--dream-idle-sec`, `--max-recall-tokens`):
+Run `src/Glacier.MemEx.Gateway` as an OpenAI-compatible HTTP proxy in front of an upstream LLM server (such as `Glacier.Strix` `strix-serve` or `llama-server`) to add persistent episodic memory and idle Sleep Consolidation without client-side changes:
 
-- **Turn-1 Frozen Recall & Gating (`MemExStore.RecallForTurn1Async` / `RecallWithDetailsAsync`):** Queries `MemExEngine` once on Turn 1, filters candidates against `suppressedLowUtilityIds` and domain entity/keyword overlap (`ExtractEntities`, `FindDomainOverlaps`), and caches the frozen `[Glacier MemEx Recalled Context]` block per session SHA-256 key (`SessionMemoryCache`).
-- **SSE Tee (`SseResponseTee`):** Feeds raw UTF-8 SSE chunks (`Feed` + `FlushPending`), flushes incomplete multibyte sequences on EOF, strips `<tool_call>` XML via `StreamingToolCallSanitizer`, and captures `timings` (`cache_n`, `prompt_n`, `predicted_per_second`) without blocking downstream bytes.
-- **Management Endpoints:** `/memex/status`, `/memex/memories`, `DELETE /memex/memories/{id}`, `/memex/metrics`, `/memex/recall-preview?q=...`, `POST /memex/remember`, and `POST /memex/dream`.
+```bash
+dotnet run --project src/Glacier.MemEx.Gateway/Glacier.MemEx.Gateway.csproj -c Release -- \
+  --host 0.0.0.0 --port 8085 \
+  --upstream http://127.0.0.1:8086 \
+  --store ./memex_store.jsonl \
+  --dream-idle-sec 300 \
+  --enable-symbolic-verifier
+```
+
+#### Core Gateway Flags & Behavior
+
+| Flag | Default | Purpose |
+| :--- | :--- | :--- |
+| `--host <addr>` | `127.0.0.1` | Bind address for HTTP proxy and management routes |
+| `--port <port>` | `8085` | Listening port |
+| `--upstream <url>` | — | Upstream OpenAI-compatible inference server base URL |
+| `--store <path>` | `./memex_store.jsonl` | Append-only JSONL trace log and root directory for `sessions/` archive |
+| `--max-recall-tokens <n>` | `350` | Token budget for the Turn-1 `[Glacier MemEx Recalled Context]` block |
+| `--dream-idle-sec <sec>` | `300` | Idle delay before `DreamConsolidator` distills unconsolidated traces into `Dream` memories |
+
+- **Prefix-Cache Stability (`SessionMemoryCache`):** Keys each conversation by `SHA256(system_text + "\0" + first_user_text)` inside a 64-session LRU cache. Turn 1 queries `MemExEngine` once and freezes the recalled context block; turns 2 through N re-inject that byte-identical block into the first `system`/`developer` message (or prepend it to the first `user` message), handling string and array-of-parts OpenAI formats.
+- **Domain Relevance & Utility Gating (`MemExStore.RecallForTurn1Async` / `RecallWithDetailsAsync`):** Candidates pass only when they share at least one non-generic domain entity (such as `C#`, `.NET`, IP/host identifiers, or project/tool names) or at least two non-stopword terms with cosine similarity `>= 0.05` against Turn 1 (unless tagged `"GlobalPreference"` in `Breadcrumbs`). Memories injected `>= 2` times with `0` follow-through hits (`utility_score < 0.25` in `memex_telemetry.jsonl`) are suppressed from automatic Turn-1 recall.
+- **SSE Tee (`SseResponseTee`):** Streams raw UTF-8 SSE frames with `TCP_NODELAY` and disabled buffering, flushes incomplete multibyte sequences on EOF, strips `<tool_call>` XML via `StreamingToolCallSanitizer`, and extracts upstream `timings` (`cache_n`, `prompt_n`, `predicted_per_second`).
+- **Idle Sleep Consolidation (`DreamConsolidator`):** After `--dream-idle-sec` with no active request and at least two unconsolidated traces, exports candidates via `ExportConsolidationCandidates`, prompts the upstream LLM to distill engineering rules (`Dream` memories with importance `3.5–4.5`), and prunes consolidated raw entries via `PruneTraces`.
+
+#### Infinite-Horizon Session Archive & Streamable-HTTP MCP (`POST /mcp`)
+
+- **Lossless Out-of-Band Archive (`SessionArchiveStore`):** Appends delta-deduped user, tool, and assistant turns (up to `64 KB`/msg) to `<store_dir>/sessions/<root_id_12>.jsonl` without altering active `messages[]`.
+- **Safe Compaction Epoch Linking:** Links a compacted epoch to its active root session only when `SHA256(system)` matches a session seen within `30` minutes and early messages contain `<conversation-checkpoint>` or a non-XML-doc `<summary>` tag, preserving the frozen Turn-1 recall block across compactions.
+- **Pull-Based Retrieval (`POST /mcp`):** Exposes 4 read-only JSON-RPC 2.0 tools (`search_history`, `get_turn`, `get_session_summary`, `list_sessions`) backed by BM25 + path/symbol boost + `FastHash` scoring, capped at `<= 4,000` chars per call.
+
+#### Gateway Endpoints
+
+| Endpoint | Purpose |
+| :--- | :--- |
+| `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` | Transparent OpenAI proxy (SSE + JSON, up to 32 MB request body) |
+| `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Streamable-HTTP JSON-RPC 2.0 MCP server for read-only session archive tools |
+| `GET /memex/status` | Raw, consolidated, and dream counts; active cached sessions; `session_archive`; `mcp_calls`; `symbolic_verifier` telemetry |
+| `GET /memex/memories` | List stored raw traces and consolidated dream memories |
+| `DELETE /memex/memories/{id}` | Remove a memory by full ID or unique prefix (`>= 6` chars) |
+| `GET /memex/metrics` | `with_recall` vs `without_recall` cohorts, dream compression ratio, top/low-utility memories |
+| `GET /memex/recall-preview?q=...` | Dry-run Turn-1 recall and domain/utility filtering without calling the LLM |
+| `POST /memex/remember` | Store an explicit memory (`content`, `entities`, `breadcrumbs`, `importance`) |
+| `POST /memex/dream` | Trigger a Sleep Consolidation cycle immediately |
 
 ---
 
