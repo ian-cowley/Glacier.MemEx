@@ -7,6 +7,16 @@
 ## Scoring & Packing Pipeline
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart LR
     Traces["EpisodicTrace Store"] --> Decay["PowerLawDecayCalculator (ACT-R B_i(t))"]
     Traces --> Vec["TwoTierVectorFilter (FWHT 1-bit Hamming -> FP32 Cosine)"]
@@ -60,6 +70,16 @@ Combines weighted signals into $u_i = \exp(A_i(t))$ and solves an `ArrayPool`-ba
 When `--enable-symbolic-verifier` is active, the gateway adds an opt-in neuro-symbolic verification loop after Turn 1 without altering the Turn-1 prompt prefix.
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart TD
     T1["Turn 1: Upstream LLM (Untouched, tools=[])"] --> Trig["SymbolicTrigger.Evaluate"]
     Trig -->|Skip: prose / client tools| OutOrig["Emit Unmodified Turn 1"]
