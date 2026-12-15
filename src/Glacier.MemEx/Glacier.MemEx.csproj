@@ -13,8 +13,8 @@
     
     <!-- Package Metadata -->
     <PackageId>Glacier.MemEx</PackageId>
-    <Version>1.6.1</Version>
-    <PackageReleaseNotes>v1.6.1: Aligned Glacier.Inference 1.13.1 and Glacier.Rag 1.5.1 dependencies.</PackageReleaseNotes>
+    <Version>1.6.2</Version>
+    <PackageReleaseNotes>v1.6.2: Aligned Glacier.Vector 2.0.0 dependency.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier Software</Company>
     <Product>Glacier .NET 10 Ecosystem</Product>
