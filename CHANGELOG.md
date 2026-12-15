@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.MemEx` are documented here.
 
+## [1.6.2] - 2026-12-15
+
+- Aligned `Glacier.Vector` (`2.0.0`) package dependency.
+
 ## [1.6.1] - 2026-12-09
 
 - Aligned `Glacier.Inference` (`1.13.1`) and `Glacier.Rag` (`1.5.1`) package dependencies.
