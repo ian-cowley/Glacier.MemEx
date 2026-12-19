@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
@@ -288,7 +289,7 @@ public sealed partial class MemExMetrics
         return memStats;
     }
 
-    public object BuildMetricsSnapshot()
+    public JsonObject BuildMetricsSnapshot()
     {
         MemExStoreCounts storeCounts = _store.GetCounts();
         IReadOnlyList<StoredMemoryRecord> allMemories = _store.GetAllRecordsSnapshot();
@@ -320,105 +321,145 @@ public sealed partial class MemExMetrics
                 ? (m.Content.Length > 120 ? m.Content[..117] + "..." : m.Content)
                 : "(pruned/unknown)";
 
-            return new
-            {
-                memory_id = acc.MemoryId,
-                kind = m?.Kind ?? "unknown",
-                base_importance = m?.BaseImportance ?? 0f,
-                content_preview = preview,
-                times_injected = acc.TimesInjected,
-                times_followed_through = acc.TimesFollowedThrough,
-                sessions_zero_error = acc.SessionsZeroError,
-                sessions_with_error = acc.SessionsWithError,
-                utility_score = utilityScore,
+            return (
+                memory_id: acc.MemoryId,
+                kind: m?.Kind ?? "unknown",
+                base_importance: m?.BaseImportance ?? 0f,
+                content_preview: preview,
+                times_injected: acc.TimesInjected,
+                times_followed_through: acc.TimesFollowedThrough,
+                sessions_zero_error: acc.SessionsZeroError,
+                sessions_with_error: acc.SessionsWithError,
+                utility_score: utilityScore,
                 suppressed
-            };
+            );
         }).ToList();
 
-        var topUseful = memViews
+        static JsonObject ToMemJson((
+            string memory_id,
+            string kind,
+            float base_importance,
+            string content_preview,
+            int times_injected,
+            int times_followed_through,
+            int sessions_zero_error,
+            int sessions_with_error,
+            double utility_score,
+            bool suppressed) v) => new()
+        {
+            ["memory_id"] = v.memory_id,
+            ["kind"] = v.kind,
+            ["base_importance"] = v.base_importance,
+            ["content_preview"] = v.content_preview,
+            ["times_injected"] = v.times_injected,
+            ["times_followed_through"] = v.times_followed_through,
+            ["sessions_zero_error"] = v.sessions_zero_error,
+            ["sessions_with_error"] = v.sessions_with_error,
+            ["utility_score"] = v.utility_score,
+            ["suppressed"] = v.suppressed
+        };
+
+        var topUseful = new JsonArray();
+        foreach (var v in memViews
             .OrderByDescending(v => v.times_followed_through)
             .ThenByDescending(v => v.utility_score)
             .ThenByDescending(v => v.times_injected)
-            .Take(10)
-            .ToList();
+            .Take(10))
+        {
+            topUseful.Add(ToMemJson(v));
+        }
 
-        var lowUtility = memViews
+        var lowUtility = new JsonArray();
+        foreach (var v in memViews
             .Where(v => v.times_injected >= 2 && v.times_followed_through == 0)
             .OrderByDescending(v => v.times_injected)
             .ThenBy(v => v.utility_score)
-            .Take(10)
-            .ToList();
+            .Take(10))
+        {
+            lowUtility.Add(ToMemJson(v));
+        }
 
-        var suppressedIds = memViews
+        var suppressedIds = new JsonArray();
+        foreach (var id in memViews
             .Where(v => v.suppressed && memById.ContainsKey(v.memory_id))
-            .Select(v => v.memory_id)
-            .ToList();
+            .Select(v => v.memory_id))
+        {
+            suppressedIds.Add(id);
+        }
 
         double compressionRatio = storeCounts.DreamTotal > 0
             ? Math.Round((double)storeCounts.RawConsolidated / storeCounts.DreamTotal, 2)
             : 0.0;
 
-        return new
+        var recentSessions = new JsonArray();
+        foreach (var s in allSessions.TakeLast(20))
         {
-            telemetry_path = _telemetryPath,
-            total_sessions = allSessions.Count,
-            suppressed_low_utility_count = suppressedIds.Count,
-            suppressed_low_utility_ids = suppressedIds,
-            with_recall = SummarizeCohort(withRecall),
-            without_recall = SummarizeCohort(withoutRecall),
-            dream_compression = new
+            var recIds = new JsonArray();
+            foreach (string id in s.RecalledMemoryIds) recIds.Add(id);
+            recentSessions.Add(new JsonObject
             {
-                raw_traces_consolidated = storeCounts.RawConsolidated,
-                dream_rules_created = storeCounts.DreamTotal,
-                compression_ratio = compressionRatio
+                ["session_key"] = s.SessionKey.Length >= 12 ? s.SessionKey[..12] : s.SessionKey,
+                ["had_recall"] = s.HadRecall,
+                ["recalled_memory_ids"] = recIds,
+                ["recalled_tokens"] = s.RecalledTokens,
+                ["turns"] = s.Turns,
+                ["tool_error_count"] = s.ToolErrorCount,
+                ["entity_followthrough_hits"] = s.EntityFollowthroughHits,
+                ["avg_prefix_cache_pct"] = s.AvgPrefixCachePct,
+                ["avg_tg"] = s.AvgTg,
+                ["first_seen_utc"] = s.FirstSeenUtc,
+                ["last_seen_utc"] = s.LastSeenUtc
+            });
+        }
+
+        return new JsonObject
+        {
+            ["telemetry_path"] = _telemetryPath,
+            ["total_sessions"] = allSessions.Count,
+            ["suppressed_low_utility_count"] = suppressedIds.Count,
+            ["suppressed_low_utility_ids"] = suppressedIds,
+            ["with_recall"] = SummarizeCohort(withRecall),
+            ["without_recall"] = SummarizeCohort(withoutRecall),
+            ["dream_compression"] = new JsonObject
+            {
+                ["raw_traces_consolidated"] = storeCounts.RawConsolidated,
+                ["dream_rules_created"] = storeCounts.DreamTotal,
+                ["compression_ratio"] = compressionRatio
             },
-            top_useful_memories = topUseful,
-            low_utility_memories = lowUtility,
-            recent_sessions = allSessions.TakeLast(20).Select(s => new
-            {
-                session_key = s.SessionKey.Length >= 12 ? s.SessionKey[..12] : s.SessionKey,
-                had_recall = s.HadRecall,
-                recalled_memory_ids = s.RecalledMemoryIds,
-                recalled_tokens = s.RecalledTokens,
-                turns = s.Turns,
-                tool_error_count = s.ToolErrorCount,
-                entity_followthrough_hits = s.EntityFollowthroughHits,
-                avg_prefix_cache_pct = s.AvgPrefixCachePct,
-                avg_tg = s.AvgTg,
-                first_seen_utc = s.FirstSeenUtc,
-                last_seen_utc = s.LastSeenUtc
-            }).ToList()
+            ["top_useful_memories"] = topUseful,
+            ["low_utility_memories"] = lowUtility,
+            ["recent_sessions"] = recentSessions
         };
     }
 
-    private static object SummarizeCohort(List<SessionTelemetryRecord> cohort)
+    private static JsonObject SummarizeCohort(List<SessionTelemetryRecord> cohort)
     {
         if (cohort.Count == 0)
         {
-            return new
+            return new JsonObject
             {
-                sessions = 0,
-                avg_turns = 0.0,
-                avg_tool_errors = 0.0,
-                avg_cache_pct = 0.0,
-                avg_tg = 0.0,
-                avg_recalled_tokens = 0.0,
-                total_followthrough_hits = 0
+                ["sessions"] = 0,
+                ["avg_turns"] = 0.0,
+                ["avg_tool_errors"] = 0.0,
+                ["avg_cache_pct"] = 0.0,
+                ["avg_tg"] = 0.0,
+                ["avg_recalled_tokens"] = 0.0,
+                ["total_followthrough_hits"] = 0
             };
         }
 
         var withCache = cohort.Where(s => s.CachePctSamples > 0).ToList();
         var withTg = cohort.Where(s => s.TgSamples > 0).ToList();
 
-        return new
+        return new JsonObject
         {
-            sessions = cohort.Count,
-            avg_turns = Math.Round(cohort.Average(s => s.Turns), 2),
-            avg_tool_errors = Math.Round(cohort.Average(s => s.ToolErrorCount), 2),
-            avg_cache_pct = withCache.Count > 0 ? Math.Round(withCache.Average(s => s.AvgPrefixCachePct), 2) : 0.0,
-            avg_tg = withTg.Count > 0 ? Math.Round(withTg.Average(s => s.AvgTg), 2) : 0.0,
-            avg_recalled_tokens = Math.Round(cohort.Average(s => s.RecalledTokens), 1),
-            total_followthrough_hits = cohort.Sum(s => s.EntityFollowthroughHits)
+            ["sessions"] = cohort.Count,
+            ["avg_turns"] = Math.Round(cohort.Average(s => s.Turns), 2),
+            ["avg_tool_errors"] = Math.Round(cohort.Average(s => s.ToolErrorCount), 2),
+            ["avg_cache_pct"] = withCache.Count > 0 ? Math.Round(withCache.Average(s => s.AvgPrefixCachePct), 2) : 0.0,
+            ["avg_tg"] = withTg.Count > 0 ? Math.Round(withTg.Average(s => s.AvgTg), 2) : 0.0,
+            ["avg_recalled_tokens"] = Math.Round(cohort.Average(s => s.RecalledTokens), 1),
+            ["total_followthrough_hits"] = cohort.Sum(s => s.EntityFollowthroughHits)
         };
     }
 

@@ -41,6 +41,23 @@ public sealed class MemExEngine : IDisposable
     private string? _activeEndpoint;
     private string? _activeModelId;
     private int _disposed;
+    private int _activeOps;
+
+    private void BeginOperation()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        Interlocked.Increment(ref _activeOps);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            Interlocked.Decrement(ref _activeOps);
+            throw new ObjectDisposedException(nameof(MemExEngine));
+        }
+    }
+
+    private void EndOperation()
+    {
+        Interlocked.Decrement(ref _activeOps);
+    }
 
     public MemExEngine(MemExOptions? options = null)
     {
@@ -132,53 +149,67 @@ public sealed class MemExEngine : IDisposable
 
     public void StoreTrace(EpisodicTrace trace)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        ArgumentNullException.ThrowIfNull(trace);
-
-        EnsureTokenCount(trace);
-        EvaluateNoveltyIfEnabled(trace);
-
-        float[]? existing = trace.Embedding;
-        if ((existing == null || existing.Length == 0) &&
-            _options.AutoEmbedMissingVectors &&
-            !string.IsNullOrWhiteSpace(trace.Content))
+        BeginOperation();
+        try
         {
-            IEmbeddingModel? resolved = Volatile.Read(ref _resolvedModel);
-            if (resolved != null && resolved is not OpenAiEmbeddingModel)
-            {
-                trace.SetEmbedding(GenerateSyncEmbedding(resolved, trace.Content));
-            }
-            else
-            {
-                float[] embedded = BridgeSync(() => ComputeAutoEmbeddingAsync(trace.Content, CancellationToken.None));
-                trace.SetEmbedding(embedded);
-            }
-        }
+            ArgumentNullException.ThrowIfNull(trace);
 
-        QuantizeTraceIfNeeded(trace);
-        StoreTraceWithTopologyUpdate(trace);
+            EnsureTokenCount(trace);
+            EvaluateNoveltyIfEnabled(trace);
+
+            float[]? existing = trace.Embedding;
+            if ((existing == null || existing.Length == 0) &&
+                _options.AutoEmbedMissingVectors &&
+                !string.IsNullOrWhiteSpace(trace.Content))
+            {
+                IEmbeddingModel? resolved = Volatile.Read(ref _resolvedModel);
+                if (resolved != null && resolved is not OpenAiEmbeddingModel)
+                {
+                    trace.SetEmbedding(GenerateSyncEmbedding(resolved, trace.Content));
+                }
+                else
+                {
+                    float[] embedded = BridgeSync(() => ComputeAutoEmbeddingAsync(trace.Content, CancellationToken.None));
+                    trace.SetEmbedding(embedded);
+                }
+            }
+
+            QuantizeTraceIfNeeded(trace);
+            StoreTraceWithTopologyUpdate(trace);
+        }
+        finally
+        {
+            EndOperation();
+        }
     }
 
     public async Task StoreTraceAsync(EpisodicTrace trace, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        ArgumentNullException.ThrowIfNull(trace);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        EnsureTokenCount(trace);
-        EvaluateNoveltyIfEnabled(trace);
-
-        float[]? existing = trace.Embedding;
-        if ((existing == null || existing.Length == 0) &&
-            _options.AutoEmbedMissingVectors &&
-            !string.IsNullOrWhiteSpace(trace.Content))
+        BeginOperation();
+        try
         {
-            float[] embedded = await ComputeAutoEmbeddingAsync(trace.Content, cancellationToken).ConfigureAwait(false);
-            trace.SetEmbedding(embedded);
-        }
+            ArgumentNullException.ThrowIfNull(trace);
+            cancellationToken.ThrowIfCancellationRequested();
 
-        QuantizeTraceIfNeeded(trace);
-        StoreTraceWithTopologyUpdate(trace);
+            EnsureTokenCount(trace);
+            EvaluateNoveltyIfEnabled(trace);
+
+            float[]? existing = trace.Embedding;
+            if ((existing == null || existing.Length == 0) &&
+                _options.AutoEmbedMissingVectors &&
+                !string.IsNullOrWhiteSpace(trace.Content))
+            {
+                float[] embedded = await ComputeAutoEmbeddingAsync(trace.Content, cancellationToken).ConfigureAwait(false);
+                trace.SetEmbedding(embedded);
+            }
+
+            QuantizeTraceIfNeeded(trace);
+            StoreTraceWithTopologyUpdate(trace);
+        }
+        finally
+        {
+            EndOperation();
+        }
     }
 
     public MemoryQueryResult Query(
@@ -188,38 +219,44 @@ public sealed class MemExEngine : IDisposable
         long? currentTimestampUs = null,
         int? maxTokens = null)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-        if (queryEmbedding.Length > 0 && !TwoTierVectorFilter.AreAllFinite(queryEmbedding))
+        BeginOperation();
+        try
         {
-            throw new ArgumentException("Query embedding contains non-finite (NaN or Infinity) values.", nameof(queryEmbedding));
-        }
+            if (queryEmbedding.Length > 0 && !TwoTierVectorFilter.AreAllFinite(queryEmbedding))
+            {
+                throw new ArgumentException("Query embedding contains non-finite (NaN or Infinity) values.", nameof(queryEmbedding));
+            }
 
-        if (_traces.IsEmpty)
+            if (_traces.IsEmpty)
+            {
+                return new MemoryQueryResult();
+            }
+
+            var traceList = _traces.Values.ToList();
+            if (traceList.Count == 0)
+            {
+                return new MemoryQueryResult();
+            }
+
+            if (queryEmbedding.IsEmpty &&
+                _options.AutoEmbedMissingVectors &&
+                !string.IsNullOrWhiteSpace(queryText) &&
+                HasAnyEmbeddedTrace(traceList))
+            {
+                IEmbeddingModel? resolved = Volatile.Read(ref _resolvedModel);
+                float[] autoVec = (resolved != null && resolved is not OpenAiEmbeddingModel)
+                    ? GenerateSyncEmbedding(resolved, queryText)
+                    : BridgeSync(() => ComputeAutoEmbeddingAsync(queryText, CancellationToken.None));
+
+                return QueryCore(autoVec, queryEntities, currentTimestampUs, maxTokens, traceList);
+            }
+
+            return QueryCore(queryEmbedding, queryEntities, currentTimestampUs, maxTokens, traceList);
+        }
+        finally
         {
-            return new MemoryQueryResult();
+            EndOperation();
         }
-
-        var traceList = _traces.Values.ToList();
-        if (traceList.Count == 0)
-        {
-            return new MemoryQueryResult();
-        }
-
-        if (queryEmbedding.IsEmpty &&
-            _options.AutoEmbedMissingVectors &&
-            !string.IsNullOrWhiteSpace(queryText) &&
-            HasAnyEmbeddedTrace(traceList))
-        {
-            IEmbeddingModel? resolved = Volatile.Read(ref _resolvedModel);
-            float[] autoVec = (resolved != null && resolved is not OpenAiEmbeddingModel)
-                ? GenerateSyncEmbedding(resolved, queryText)
-                : BridgeSync(() => ComputeAutoEmbeddingAsync(queryText, CancellationToken.None));
-
-            return QueryCore(autoVec, queryEntities, currentTimestampUs, maxTokens, traceList);
-        }
-
-        return QueryCore(queryEmbedding, queryEntities, currentTimestampUs, maxTokens, traceList);
     }
 
     public async Task<MemoryQueryResult> QueryAsync(
@@ -230,35 +267,42 @@ public sealed class MemExEngine : IDisposable
         int? maxTokens = null,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (!queryEmbedding.IsEmpty && !TwoTierVectorFilter.AreAllFinite(queryEmbedding.Span))
+        BeginOperation();
+        try
         {
-            throw new ArgumentException("Query embedding contains non-finite (NaN or Infinity) values.", nameof(queryEmbedding));
-        }
+            cancellationToken.ThrowIfCancellationRequested();
 
-        if (_traces.IsEmpty)
+            if (!queryEmbedding.IsEmpty && !TwoTierVectorFilter.AreAllFinite(queryEmbedding.Span))
+            {
+                throw new ArgumentException("Query embedding contains non-finite (NaN or Infinity) values.", nameof(queryEmbedding));
+            }
+
+            if (_traces.IsEmpty)
+            {
+                return new MemoryQueryResult();
+            }
+
+            var traceList = _traces.Values.ToList();
+            if (traceList.Count == 0)
+            {
+                return new MemoryQueryResult();
+            }
+
+            if (queryEmbedding.IsEmpty &&
+                _options.AutoEmbedMissingVectors &&
+                !string.IsNullOrWhiteSpace(queryText) &&
+                HasAnyEmbeddedTrace(traceList))
+            {
+                float[] autoVec = await ComputeAutoEmbeddingAsync(queryText, cancellationToken).ConfigureAwait(false);
+                return QueryCore(autoVec, queryEntities, currentTimestampUs, maxTokens, traceList);
+            }
+
+            return QueryCore(queryEmbedding.Span, queryEntities, currentTimestampUs, maxTokens, traceList);
+        }
+        finally
         {
-            return new MemoryQueryResult();
+            EndOperation();
         }
-
-        var traceList = _traces.Values.ToList();
-        if (traceList.Count == 0)
-        {
-            return new MemoryQueryResult();
-        }
-
-        if (queryEmbedding.IsEmpty &&
-            _options.AutoEmbedMissingVectors &&
-            !string.IsNullOrWhiteSpace(queryText) &&
-            HasAnyEmbeddedTrace(traceList))
-        {
-            float[] autoVec = await ComputeAutoEmbeddingAsync(queryText, cancellationToken).ConfigureAwait(false);
-            return QueryCore(autoVec, queryEntities, currentTimestampUs, maxTokens, traceList);
-        }
-
-        return QueryCore(queryEmbedding.Span, queryEntities, currentTimestampUs, maxTokens, traceList);
     }
 
     private MemoryQueryResult QueryCore(
@@ -384,7 +428,7 @@ public sealed class MemExEngine : IDisposable
                 double graphScore = pprTraceScores[i];
 
                 // D) Base importance
-                double importance = Math.Clamp(trace.BaseImportance, 0.1f, 5.0f);
+                double importance = float.IsFinite(trace.BaseImportance) ? Math.Clamp(trace.BaseImportance, 0.1f, 5.0f) : 1.5;
 
                 // E) Optional additive surprisal novelty signal
                 double noveltyBoost = (_options.WeightNovelty != 0.0f && trace.HasNoveltyScore)
@@ -1025,16 +1069,12 @@ public sealed class MemExEngine : IDisposable
 
         try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
 
-        try
+        // Drain active operations before disposing embedding models or synchronization primitives.
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var spin = new SpinWait();
+        while (Volatile.Read(ref _activeOps) > 0 && sw.Elapsed < TimeSpan.FromSeconds(5))
         {
-            if (_initGate.Wait(0))
-            {
-                _initGate.Release();
-                _initGate.Dispose();
-            }
-        }
-        catch (ObjectDisposedException)
-        {
+            spin.SpinOnce();
         }
 
         if (_ownsResolvedModel)
@@ -1052,6 +1092,18 @@ public sealed class MemExEngine : IDisposable
 
             _fallbackHashModel?.Dispose();
             _fallbackHashModel = null;
+        }
+
+        try
+        {
+            if (_initGate.Wait(0))
+            {
+                _initGate.Release();
+                _initGate.Dispose();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
         }
 
         _disposeCts.Dispose();
@@ -1087,7 +1139,7 @@ public sealed class MemExEngine : IDisposable
                     _options.DecayParameterD,
                     _options.TimeScaleTauSeconds);
 
-                double importance = Math.Clamp(trace.BaseImportance, 0.1f, 5.0f) / 5.0;
+                double importance = (float.IsFinite(trace.BaseImportance) ? Math.Clamp(trace.BaseImportance, 0.1f, 5.0f) : 1.5) / 5.0;
                 double score = (_options.WeightDecay * recency) + (_options.WeightImportance * importance);
                 topHeap.Offer(trace, score);
             }

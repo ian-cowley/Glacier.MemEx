@@ -87,7 +87,8 @@ var jsonResponseOpts = new JsonSerializerOptions
 {
     Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     WriteIndented = false,
-    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    TypeInfoResolver = GatewayJsonContext.Default
 };
 
 // Low-latency TCP_NODELAY upstream HTTP client
@@ -124,8 +125,12 @@ builder.Logging.ClearProviders();
 builder.WebHost.ConfigureKestrel(kestrel =>
 {
     kestrel.Limits.MaxRequestBodySize = 32L * 1024L * 1024L; // 32 MB
-    kestrel.Limits.MinResponseDataRate = null;
-    kestrel.Limits.MinRequestBodyDataRate = null;
+    kestrel.Limits.MinResponseDataRate = null; // Preserve slow SSE LLM token streams.
+    kestrel.Limits.MinRequestBodyDataRate = new Microsoft.AspNetCore.Server.Kestrel.Core.MinDataRate(
+        bytesPerSecond: 100,
+        gracePeriod: TimeSpan.FromSeconds(10));
+    kestrel.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(30);
+    kestrel.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(2);
 
     if (listenAnyIp)
     {
@@ -141,7 +146,8 @@ var memExStore = new MemExStore(storePath, maxRecallTokens, embeddingEndpoint, e
 var memExMetrics = new MemExMetrics(storePath, memExStore);
 var sessionCache = new SessionMemoryCache(capacity: 64);
 var sessionArchive = new SessionArchiveStore(storePath, memExStore);
-var mcpHandler = new McpEndpointHandler(sessionArchive);
+var mcpHandler = new McpEndpointHandler(sessionArchive, allowedCorsOrigins);
+using var proxyGate = new SemaphoreSlim(16, 16);
 var dreamConsolidator = new DreamConsolidator(memExStore, memExMetrics, upstreamClient, upstreamUrl, dreamIdleSec);
 string resolvedVerifierPython = enableSymbolicVerifier
     ? PythonSandboxRunner.ResolvePythonExecutable(verifierPythonPath)
@@ -229,6 +235,14 @@ Func<string, CancellationToken, Task<RecallPayload>> turn1RecallFactory =
 
 app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
 {
+    if (!await proxyGate.WaitAsync(TimeSpan.FromSeconds(5), ctx.RequestAborted).ConfigureAwait(false))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        ctx.Response.ContentType = "application/json";
+        await ctx.Response.WriteAsync("{\"error\":{\"message\":\"Gateway busy; retry later.\",\"type\":\"rate_limit_error\"}}", ctx.RequestAborted).ConfigureAwait(false);
+        return;
+    }
+
     long reqId = Interlocked.Increment(ref reqCounter);
     var sw = Stopwatch.StartNew();
     dreamConsolidator.BeginUserRequest();
@@ -512,9 +526,15 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
         {
             ctx.Response.StatusCode = StatusCodes.Status502BadGateway;
             ctx.Response.ContentType = "application/json";
-            await ctx.Response.WriteAsync(
-                JsonSerializer.Serialize(new { error = new { message = $"Upstream strix-serve unreachable: {ex.Message}", type = "bad_gateway" } }, jsonResponseOpts))
-                .ConfigureAwait(false);
+            var errObj = new JsonObject
+            {
+                ["error"] = new JsonObject
+                {
+                    ["message"] = "Upstream server unreachable.",
+                    ["type"] = "bad_gateway"
+                }
+            };
+            await ctx.Response.WriteAsync(errObj.ToJsonString(jsonResponseOpts)).ConfigureAwait(false);
         }
     }
     catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
@@ -530,14 +550,21 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
         {
             ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
             ctx.Response.ContentType = "application/json";
-            await ctx.Response.WriteAsync(
-                JsonSerializer.Serialize(new { error = new { message = ex.Message, type = "gateway_error" } }, jsonResponseOpts))
-                .ConfigureAwait(false);
+            var errObj = new JsonObject
+            {
+                ["error"] = new JsonObject
+                {
+                    ["message"] = "Internal gateway error.",
+                    ["type"] = "gateway_error"
+                }
+            };
+            await ctx.Response.WriteAsync(errObj.ToJsonString(jsonResponseOpts)).ConfigureAwait(false);
         }
     }
     finally
     {
         dreamConsolidator.EndUserRequest();
+        proxyGate.Release();
     }
 });
 
@@ -566,55 +593,62 @@ app.MapDelete("/mcp", (HttpContext ctx) =>
 app.MapGet("/memex/status", () =>
 {
     MemExStoreCounts counts = memExStore.GetCounts();
-    return Results.Json(new
+    var payload = new JsonObject
     {
-        status = "ok",
-        upstream = upstreamUrl,
-        store_path = memExStore.StorePath,
-        active_in_engine = counts.ActiveInEngine,
-        raw_traces_total = counts.RawTotal,
-        raw_traces_unconsolidated = counts.RawUnconsolidated,
-        raw_traces_consolidated = counts.RawConsolidated,
-        dream_memories = counts.DreamTotal,
-        active_cached_sessions = sessionCache.ActiveSessionCount,
-        max_recall_tokens = maxRecallTokens,
-        dream_idle_sec = dreamIdleSec,
-        idle_seconds = Math.Round(dreamConsolidator.IdleSeconds, 1),
-        active_user_requests = dreamConsolidator.ActiveUserRequests,
-        is_dreaming = dreamConsolidator.IsDreaming,
-        total_dream_cycles = dreamConsolidator.TotalDreamCycles,
-        total_dreams_created = dreamConsolidator.TotalDreamsCreated,
-        last_user_activity_utc = dreamConsolidator.LastUserActivityUtc.ToString("O", CultureInfo.InvariantCulture),
-        last_dream_utc = dreamConsolidator.LastDreamUtc?.ToString("O", CultureInfo.InvariantCulture),
-        session_archive = new
+        ["status"] = "ok",
+        ["upstream"] = upstreamUrl,
+        ["store_path"] = memExStore.StorePath,
+        ["active_in_engine"] = counts.ActiveInEngine,
+        ["raw_traces_total"] = counts.RawTotal,
+        ["raw_traces_unconsolidated"] = counts.RawUnconsolidated,
+        ["raw_traces_consolidated"] = counts.RawConsolidated,
+        ["dream_memories"] = counts.DreamTotal,
+        ["active_cached_sessions"] = sessionCache.ActiveSessionCount,
+        ["max_recall_tokens"] = maxRecallTokens,
+        ["dream_idle_sec"] = dreamIdleSec,
+        ["idle_seconds"] = Math.Round(dreamConsolidator.IdleSeconds, 1),
+        ["active_user_requests"] = dreamConsolidator.ActiveUserRequests,
+        ["is_dreaming"] = dreamConsolidator.IsDreaming,
+        ["total_dream_cycles"] = dreamConsolidator.TotalDreamCycles,
+        ["total_dreams_created"] = dreamConsolidator.TotalDreamsCreated,
+        ["last_user_activity_utc"] = dreamConsolidator.LastUserActivityUtc.ToString("O", CultureInfo.InvariantCulture),
+        ["last_dream_utc"] = dreamConsolidator.LastDreamUtc?.ToString("O", CultureInfo.InvariantCulture),
+        ["session_archive"] = new JsonObject
         {
-            sessions_archived = sessionArchive.SessionsArchived,
-            turns_archived = sessionArchive.TurnsArchived,
-            linked_epochs = sessionCache.LinkedEpochsCount,
-            archive_dir = sessionArchive.SessionsDirectory
+            ["sessions_archived"] = sessionArchive.SessionsArchived,
+            ["turns_archived"] = sessionArchive.TurnsArchived,
+            ["linked_epochs"] = sessionCache.LinkedEpochsCount,
+            ["archive_dir"] = sessionArchive.SessionsDirectory
         },
-        mcp_calls = mcpHandler.TotalCalls,
-        symbolic_verifier = symbolicVerifier.GetStatusJsonObject()
-    }, jsonResponseOpts);
+        ["mcp_calls"] = mcpHandler.TotalCalls,
+        ["symbolic_verifier"] = symbolicVerifier.GetStatusJsonObject()
+    };
+    return Results.Json(payload, GatewayJsonContext.Default.JsonObject);
 });
 
 app.MapGet("/memex/memories", () =>
 {
     IReadOnlyList<StoredMemoryRecord> all = memExStore.GetAllRecordsSnapshot();
     MemExStoreCounts counts = memExStore.GetCounts();
-    return Results.Json(new
+    var memoriesArr = new JsonArray();
+    for (int i = 0; i < all.Count; i++)
     {
-        total = all.Count,
-        dream_count = counts.DreamTotal,
-        raw_unconsolidated = counts.RawUnconsolidated,
-        raw_consolidated = counts.RawConsolidated,
-        memories = all
-    }, jsonResponseOpts);
+        memoriesArr.Add(JsonSerializer.SerializeToNode(all[i], GatewayJsonContext.Default.StoredMemoryRecord));
+    }
+    var payload = new JsonObject
+    {
+        ["total"] = all.Count,
+        ["dream_count"] = counts.DreamTotal,
+        ["raw_unconsolidated"] = counts.RawUnconsolidated,
+        ["raw_consolidated"] = counts.RawConsolidated,
+        ["memories"] = memoriesArr
+    };
+    return Results.Json(payload, GatewayJsonContext.Default.JsonObject);
 });
 
 app.MapGet("/memex/metrics", () =>
 {
-    return Results.Json(memExMetrics.BuildMetricsSnapshot(), jsonResponseOpts);
+    return Results.Json(memExMetrics.BuildMetricsSnapshot(), GatewayJsonContext.Default.JsonObject);
 });
 
 app.MapGet("/memex/recall-preview", async (HttpContext ctx) =>
@@ -622,7 +656,7 @@ app.MapGet("/memex/recall-preview", async (HttpContext ctx) =>
     string q = ctx.Request.Query["q"].ToString();
     if (string.IsNullOrWhiteSpace(q))
     {
-        return Results.BadRequest(new { error = "Missing required query parameter 'q'." });
+        return Results.Json(new JsonObject { ["error"] = "Missing required query parameter 'q'." }, GatewayJsonContext.Default.JsonObject, statusCode: StatusCodes.Status400BadRequest);
     }
 
     int? budget = int.TryParse(ctx.Request.Query["max_tokens"].ToString(), out int parsedMax) && parsedMax > 0
@@ -635,90 +669,128 @@ app.MapGet("/memex/recall-preview", async (HttpContext ctx) =>
         suppressedLowUtilityIds: memExMetrics.GetSuppressedLowUtilityMemoryIds(),
         cancellationToken: ctx.RequestAborted).ConfigureAwait(false);
 
-    return Results.Json(new
+    static JsonArray ToStringArray(IReadOnlyList<string> items)
     {
-        query = preview.Query,
-        extracted_entities = preview.QueryEntities,
-        extracted_keywords = preview.QueryKeywords,
-        suppressed_low_utility_count = preview.SuppressedLowUtilityIds.Count,
-        suppressed_low_utility_ids = preview.SuppressedLowUtilityIds,
-        recalled_count = preview.Matches.Count,
-        recalled_tokens = preview.Payload.RecalledTokens,
-        recalled_memories = preview.Matches.Select(m => new
+        var arr = new JsonArray();
+        for (int i = 0; i < items.Count; i++) arr.Add(items[i]);
+        return arr;
+    }
+
+    var recalledArr = new JsonArray();
+    foreach (var m in preview.Matches)
+    {
+        recalledArr.Add(new JsonObject
         {
-            id = m.Id,
-            kind = m.Kind,
-            base_importance = m.BaseImportance,
-            matched_entities = m.MatchedEntities,
-            matched_keywords = m.MatchedKeywords,
-            is_global_preference = m.IsGlobalPreference,
-            cosine = m.CosineSimilarity,
-            content = m.Content
-        }).ToList(),
-        formatted_context = preview.Payload.FormattedContext
-    }, jsonResponseOpts);
+            ["id"] = m.Id,
+            ["kind"] = m.Kind,
+            ["base_importance"] = m.BaseImportance,
+            ["matched_entities"] = ToStringArray(m.MatchedEntities),
+            ["matched_keywords"] = ToStringArray(m.MatchedKeywords),
+            ["is_global_preference"] = m.IsGlobalPreference,
+            ["cosine"] = m.CosineSimilarity,
+            ["content"] = m.Content
+        });
+    }
+
+    var payload = new JsonObject
+    {
+        ["query"] = preview.Query,
+        ["extracted_entities"] = ToStringArray(preview.QueryEntities),
+        ["extracted_keywords"] = ToStringArray(preview.QueryKeywords),
+        ["suppressed_low_utility_count"] = preview.SuppressedLowUtilityIds.Count,
+        ["suppressed_low_utility_ids"] = ToStringArray(preview.SuppressedLowUtilityIds),
+        ["recalled_count"] = preview.Matches.Count,
+        ["recalled_tokens"] = preview.Payload.RecalledTokens,
+        ["recalled_memories"] = recalledArr,
+        ["formatted_context"] = preview.Payload.FormattedContext
+    };
+    return Results.Json(payload, GatewayJsonContext.Default.JsonObject);
 });
 
 app.MapDelete("/memex/memories/{id}", (string id) =>
 {
     if (!memExStore.DeleteMemory(id, out StoredMemoryRecord? removed, out string err))
     {
-        return Results.NotFound(new { error = err });
+        return Results.Json(new JsonObject { ["error"] = err }, GatewayJsonContext.Default.JsonObject, statusCode: StatusCodes.Status404NotFound);
     }
 
-    Console.WriteLine($"[memex-gw] Deleted memory id={removed!.Id[..8]} kind={removed.Kind}");
+    string shortId = removed!.Id.Length > 8 ? removed.Id[..8] : removed.Id;
+    Console.WriteLine($"[memex-gw] Deleted memory id={shortId} kind={removed.Kind}");
     Console.Out.Flush();
 
-    return Results.Json(new
+    var payload = new JsonObject
     {
-        status = "deleted",
-        id = removed.Id,
-        kind = removed.Kind,
-        content = removed.Content
-    }, jsonResponseOpts);
+        ["status"] = "deleted",
+        ["id"] = removed.Id,
+        ["kind"] = removed.Kind,
+        ["content"] = removed.Content
+    };
+    return Results.Json(payload, GatewayJsonContext.Default.JsonObject);
 });
 
 app.MapPost("/memex/remember", async (HttpContext ctx) =>
 {
     try
     {
-        RememberRequest? req = await JsonSerializer.DeserializeAsync<RememberRequest>(ctx.Request.Body, jsonResponseOpts, ctx.RequestAborted).ConfigureAwait(false);
+        RememberRequest? req = await JsonSerializer.DeserializeAsync(ctx.Request.Body, GatewayJsonContext.Default.RememberRequest, ctx.RequestAborted).ConfigureAwait(false);
         if (req == null || string.IsNullOrWhiteSpace(req.Content))
         {
-            return Results.BadRequest(new { error = "Missing non-empty 'content' field." });
+            return Results.Json(new JsonObject { ["error"] = "Missing non-empty 'content' field." }, GatewayJsonContext.Default.JsonObject, statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        float importance = req.Importance ?? 3.5f;
+        if (!float.IsFinite(importance))
+        {
+            return Results.Json(new JsonObject { ["error"] = "Field 'importance' must be a finite number." }, GatewayJsonContext.Default.JsonObject, statusCode: StatusCodes.Status400BadRequest);
         }
 
         StoredMemoryRecord stored = await memExStore.RememberAsync(
             content: req.Content,
             entities: req.Entities,
             breadcrumbs: req.Breadcrumbs,
-            importance: req.Importance ?? 3.5f,
+            importance: importance,
             kind: req.Kind ?? "raw",
             cancellationToken: ctx.RequestAborted).ConfigureAwait(false);
 
-        Console.WriteLine($"[memex-gw] Remembered manual memory id={stored.Id[..8]} imp={stored.BaseImportance:F1} len={stored.Content.Length}");
+        string shortId = stored.Id.Length > 8 ? stored.Id[..8] : stored.Id;
+        Console.WriteLine($"[memex-gw] Remembered manual memory id={shortId} imp={stored.BaseImportance:F1} len={stored.Content.Length}");
         Console.Out.Flush();
 
-        return Results.Json(new { status = "stored", memory = stored }, jsonResponseOpts);
+        var payload = new JsonObject
+        {
+            ["status"] = "stored",
+            ["memory"] = JsonSerializer.SerializeToNode(stored, GatewayJsonContext.Default.StoredMemoryRecord)
+        };
+        return Results.Json(payload, GatewayJsonContext.Default.JsonObject);
+    }
+    catch (ArgumentOutOfRangeException ex)
+    {
+        return Results.Json(new JsonObject { ["error"] = ex.Message }, GatewayJsonContext.Default.JsonObject, statusCode: StatusCodes.Status400BadRequest);
     }
     catch (JsonException ex)
     {
-        return Results.BadRequest(new { error = $"Invalid JSON: {ex.Message}" });
+        return Results.Json(new JsonObject { ["error"] = $"Invalid JSON: {ex.Message}" }, GatewayJsonContext.Default.JsonObject, statusCode: StatusCodes.Status400BadRequest);
     }
 });
 
 app.MapPost("/memex/dream", async (HttpContext ctx) =>
 {
     DreamCycleResult res = await dreamConsolidator.RunDreamCycleAsync(manualTrigger: true, ctx.RequestAborted).ConfigureAwait(false);
-    return Results.Json(new
+    var dreamsArr = new JsonArray();
+    for (int i = 0; i < res.CreatedDreams.Count; i++)
     {
-        ran = res.Ran,
-        reason = res.Reason,
-        source_traces_consolidated = res.SourceTracesConsolidated,
-        dreams_created = res.DreamsCreated,
-        duration_ms = res.DurationMs,
-        created_dreams = res.CreatedDreams
-    }, jsonResponseOpts);
+        dreamsArr.Add(JsonSerializer.SerializeToNode(res.CreatedDreams[i], GatewayJsonContext.Default.StoredMemoryRecord));
+    }
+    var payload = new JsonObject
+    {
+        ["ran"] = res.Ran,
+        ["reason"] = res.Reason,
+        ["source_traces_consolidated"] = res.SourceTracesConsolidated,
+        ["dreams_created"] = res.DreamsCreated,
+        ["duration_ms"] = res.DurationMs,
+        ["created_dreams"] = dreamsArr
+    };
+    return Results.Json(payload, GatewayJsonContext.Default.JsonObject);
 });
 
 Console.WriteLine(
@@ -735,19 +807,38 @@ app.Run();
 // ============================================================================
 static async Task ProxySimpleGetAsync(HttpContext ctx, HttpClient upstream, string targetUrl)
 {
+    const long maxProxyGetBytes = 4L * 1024L * 1024L;
     try
     {
-        using HttpResponseMessage resp = await upstream.GetAsync(targetUrl, ctx.RequestAborted).ConfigureAwait(false);
+        using HttpResponseMessage resp = await upstream.GetAsync(targetUrl, HttpCompletionOption.ResponseHeadersRead, ctx.RequestAborted).ConfigureAwait(false);
+        if (resp.Content.Headers.ContentLength is > maxProxyGetBytes)
+        {
+            ctx.Response.StatusCode = StatusCodes.Status502BadGateway;
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.WriteAsync("{\"status\":\"upstream_response_too_large\"}", ctx.RequestAborted).ConfigureAwait(false);
+            return;
+        }
+
         ctx.Response.StatusCode = (int)resp.StatusCode;
         ctx.Response.ContentType = resp.Content.Headers.ContentType?.ToString() ?? "application/json; charset=utf-8";
-        byte[] body = await resp.Content.ReadAsByteArrayAsync(ctx.RequestAborted).ConfigureAwait(false);
-        await ctx.Response.Body.WriteAsync(body, ctx.RequestAborted).ConfigureAwait(false);
+        await using Stream stream = await resp.Content.ReadAsStreamAsync(ctx.RequestAborted).ConfigureAwait(false);
+        byte[] buf = new byte[8192];
+        long total = 0;
+        while (true)
+        {
+            int n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), ctx.RequestAborted).ConfigureAwait(false);
+            if (n == 0) break;
+            total += n;
+            if (total > maxProxyGetBytes)
+                break;
+            await ctx.Response.Body.WriteAsync(buf.AsMemory(0, n), ctx.RequestAborted).ConfigureAwait(false);
+        }
     }
-    catch (HttpRequestException ex)
+    catch (HttpRequestException)
     {
         ctx.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
         ctx.Response.ContentType = "application/json";
-        await ctx.Response.WriteAsync($"{{\"status\":\"upstream_unavailable\",\"error\":{JsonSerializer.Serialize(ex.Message)}}}")
+        await ctx.Response.WriteAsync("{\"status\":\"upstream_unavailable\"}", ctx.RequestAborted)
             .ConfigureAwait(false);
     }
 }

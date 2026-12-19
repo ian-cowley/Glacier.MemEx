@@ -602,6 +602,10 @@ public sealed partial class MemExStore : IDisposable
             ? breadcrumbs.Where(b => !string.IsNullOrWhiteSpace(b)).Select(b => b.Trim()).Take(6).ToList()
             : ["Manual", "Memory"];
 
+        if (!float.IsFinite(importance))
+        {
+            throw new ArgumentOutOfRangeException(nameof(importance), importance, "Importance must be a finite number.");
+        }
         float clampedImp = Math.Clamp(importance, 0.5f, 5.0f);
         string normKind = string.Equals(kind, "dream", StringComparison.OrdinalIgnoreCase) ? "dream" : "raw";
 
@@ -789,7 +793,7 @@ public sealed partial class MemExStore : IDisposable
                 }
             }
 
-            float imp = Math.Clamp(d.Importance, 3.5f, 4.5f);
+            float imp = float.IsFinite(d.Importance) ? Math.Clamp(d.Importance, 3.5f, 4.5f) : 4.0f;
 
             var dreamRec = new StoredMemoryRecord
             {
@@ -948,7 +952,7 @@ public sealed partial class MemExStore : IDisposable
             TimestampUs = rec.TimestampUs,
             Entities = new List<string>(rec.Entities),
             Breadcrumbs = new List<string>(rec.Breadcrumbs),
-            BaseImportance = Math.Clamp(rec.BaseImportance, 0.1f, 5.0f),
+            BaseImportance = float.IsFinite(rec.BaseImportance) ? Math.Clamp(rec.BaseImportance, 0.1f, 5.0f) : 1.5f,
             Metadata = new Dictionary<string, string>(rec.Metadata, StringComparer.Ordinal)
         };
     }
