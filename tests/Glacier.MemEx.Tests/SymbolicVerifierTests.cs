@@ -195,6 +195,10 @@ print(f"OK:{total}:{digest}")
     [InlineData("import sqlite3\ncon = sqlite3.connect(':memory:')\ncon.execute('PRAGMA writable_schema = ON')")]
     [InlineData("from operator import *\nprint(add(1, 2))")]
     [InlineData("class X:\n    def __getattribute__(self, name): return None")]
+    [InlineData("import random\ndef steal(self):\n    return self._os\nsteal(random)")]
+    [InlineData("class C:\n    def leak(self):\n        return self._os\nimport random\nC.leak(random)")]
+    [InlineData("class C:\n    @staticmethod\n    def leak(self):\n        return self._os\nimport random\nC.leak(random)")]
+    [InlineData("class C:\n    def f(self):\n        self = 1\n        return self._x")]
     public async Task Sandbox_BlocksSecurityEscapeAttempts(string attackCode)
     {
         SandboxResult res = await _sandbox.ExecuteAsync(attackCode);
@@ -221,6 +225,24 @@ print(f"OK:{total}:{digest}")
         Assert.False(res.Ok);
         Assert.True(res.Blocked);
         Assert.Equal("SandboxAuditError", res.ErrorType);
+    }
+
+    [Fact]
+    public async Task Sandbox_EnforcesBoundedStdoutHardLimit()
+    {
+        SandboxResult res = await _sandbox.ExecuteAsync("print('A' * 300000)");
+        Assert.False(res.Ok);
+        Assert.Equal("MemoryError", res.ErrorType);
+        Assert.False(res.IsCleanCounterexample);
+    }
+
+    [Fact]
+    public async Task Sandbox_EnforcesMemoryCapWithoutCrashingHost()
+    {
+        SandboxResult res = await _sandbox.ExecuteAsync("buf = bytearray(600 * 1024 * 1024)", timeoutMs: 5000);
+        Assert.False(res.Ok);
+        Assert.False(res.IsCleanCounterexample);
+        Assert.NotEmpty(res.Error);
     }
 
     // =========================================================================

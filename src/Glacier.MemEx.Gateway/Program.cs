@@ -12,7 +12,7 @@ using Glacier.MemEx.Gateway;
 using Microsoft.AspNetCore.Http.Features;
 
 // Parse CLI arguments cleanly before building WebApplication
-string listenHost = "0.0.0.0";
+string listenHost = GatewaySecurityPolicy.DefaultListenHost;
 int listenPort = 8085;
 string upstreamUrl = "http://127.0.0.1:8086";
 string storePath = "./memex_store.jsonl";
@@ -24,6 +24,9 @@ string? verifierPythonPath = null;
 int verifierTimeoutMs = 3000;
 bool enableNoveltyGating = false;
 double dreamMinGain = 0.45;
+string? apiKey = Environment.GetEnvironmentVariable(GatewaySecurityPolicy.ApiKeyEnvVar);
+bool allowUnauthenticatedLan = false;
+var allowedCorsOrigins = new List<string>();
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -40,10 +43,13 @@ for (int i = 0; i < args.Length; i++)
     else if (a == "--verifier-timeout-ms" && i + 1 < args.Length && int.TryParse(args[++i], out int vt) && vt > 0) verifierTimeoutMs = vt;
     else if (a == "--enable-novelty-gating") enableNoveltyGating = true;
     else if (a == "--dream-min-gain" && i + 1 < args.Length && double.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out double dmg) && double.IsFinite(dmg) && dmg >= 0.0) dreamMinGain = dmg;
+    else if (a == "--api-key" && i + 1 < args.Length) apiKey = args[++i];
+    else if (a == "--allow-unauthenticated-lan") allowUnauthenticatedLan = true;
+    else if (a == "--cors-origin" && i + 1 < args.Length) allowedCorsOrigins.Add(args[++i]);
     else if (a is "-h" or "--help")
     {
         Console.WriteLine("Glacier.MemEx.Gateway — Transparent Memory & Idle Sleep Consolidation Gateway");
-        Console.WriteLine("  --host <ip>                  Bind address (default: 0.0.0.0)");
+        Console.WriteLine($"  --host <ip>                  Bind address (default: {GatewaySecurityPolicy.DefaultListenHost})");
         Console.WriteLine("  --port <port>                Listen port (default: 8085)");
         Console.WriteLine("  --upstream <url>             Upstream OpenAI/strix-serve URL (default: http://127.0.0.1:8086)");
         Console.WriteLine("  --store <path>               JSONL persistence file (default: ./memex_store.jsonl)");
@@ -55,8 +61,26 @@ for (int i = 0; i < args.Length; i++)
         Console.WriteLine("  --verifier-timeout-ms <ms>   Per-execution sandbox timeout in milliseconds (default: 3000)");
         Console.WriteLine("  --enable-novelty-gating      Filter near-duplicate turns on capture via MDL surprisal novelty (default: off)");
         Console.WriteLine("  --dream-min-gain <ratio>     Minimum MDL compression-gain ratio for Sleep Consolidation (default: 0.45; 0 disables)");
+        Console.WriteLine($"  --api-key <key>              Require Bearer/X-API-Key auth (or env {GatewaySecurityPolicy.ApiKeyEnvVar})");
+        Console.WriteLine("  --allow-unauthenticated-lan  Explicitly permit unauthenticated non-loopback bind");
+        Console.WriteLine("  --cors-origin <origin>       Allow explicit CORS origin (repeatable; loopback-only by default)");
         return;
     }
+}
+
+if (!GatewaySecurityPolicy.TryResolveBindAddress(listenHost, out IPAddress? bindAddress, out bool listenAnyIp, out string? bindError) || bindAddress is null)
+{
+    Console.Error.WriteLine($"[SECURITY] {bindError}");
+    Environment.ExitCode = 2;
+    return;
+}
+
+string? securityError = GatewaySecurityPolicy.ValidateStartupSecurity(bindAddress, listenAnyIp, apiKey, allowUnauthenticatedLan);
+if (securityError is not null)
+{
+    Console.Error.WriteLine($"[SECURITY] {securityError}");
+    Environment.ExitCode = 2;
+    return;
 }
 
 var jsonResponseOpts = new JsonSerializerOptions
@@ -103,17 +127,13 @@ builder.WebHost.ConfigureKestrel(kestrel =>
     kestrel.Limits.MinResponseDataRate = null;
     kestrel.Limits.MinRequestBodyDataRate = null;
 
-    if (listenHost == "0.0.0.0" || listenHost == "*")
+    if (listenAnyIp)
     {
         kestrel.ListenAnyIP(listenPort);
-    }
-    else if (IPAddress.TryParse(listenHost, out IPAddress? ip))
-    {
-        kestrel.Listen(ip, listenPort);
     }
     else
     {
-        kestrel.ListenAnyIP(listenPort);
+        kestrel.Listen(bindAddress, listenPort);
     }
 });
 
@@ -146,18 +166,44 @@ builder.Services.AddSingleton<IHostedService>(dreamConsolidator);
 var app = builder.Build();
 long reqCounter = 0;
 
-// Uniform CORS middleware
+// Loopback-scoped CORS + optional constant-time API key authentication middleware
 app.Use(async (context, next) =>
 {
-    context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-    context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
-    context.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With, Mcp-Session-Id, MCP-Protocol-Version";
-    context.Response.Headers["Access-Control-Expose-Headers"] = "Mcp-Session-Id, MCP-Protocol-Version";
+    string? requestOrigin = context.Request.Headers.Origin.ToString();
+    string? allowedOrigin = GatewaySecurityPolicy.ResolveAllowedCorsOrigin(requestOrigin, allowedCorsOrigins);
+    if (allowedOrigin is not null)
+    {
+        context.Response.Headers["Access-Control-Allow-Origin"] = allowedOrigin;
+        context.Response.Headers["Vary"] = "Origin";
+        context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
+        context.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-API-Key, X-Requested-With, Mcp-Session-Id, MCP-Protocol-Version";
+        context.Response.Headers["Access-Control-Expose-Headers"] = "Mcp-Session-Id, MCP-Protocol-Version";
+    }
+
     if (HttpMethods.IsOptions(context.Request.Method))
     {
-        context.Response.StatusCode = StatusCodes.Status204NoContent;
+        context.Response.StatusCode = allowedOrigin is not null
+            ? StatusCodes.Status204NoContent
+            : StatusCodes.Status403Forbidden;
         return;
     }
+
+    bool isHealthGet = HttpMethods.IsGet(context.Request.Method) &&
+                       string.Equals(context.Request.Path.Value, "/health", StringComparison.OrdinalIgnoreCase);
+    if (!isHealthGet && !string.IsNullOrEmpty(apiKey))
+    {
+        string? authHeader = context.Request.Headers.Authorization.ToString();
+        string? xApiKey = context.Request.Headers["X-API-Key"].ToString();
+        if (!GatewaySecurityPolicy.VerifyBearerOrApiKey(authHeader, xApiKey, apiKey))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            context.Response.Headers["WWW-Authenticate"] = "Bearer";
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync("{\"error\":{\"message\":\"Unauthorized\",\"type\":\"authentication_error\"}}").ConfigureAwait(false);
+            return;
+        }
+    }
+
     await next(context).ConfigureAwait(false);
 });
 

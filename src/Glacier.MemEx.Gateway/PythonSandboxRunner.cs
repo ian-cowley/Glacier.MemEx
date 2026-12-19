@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -27,14 +28,16 @@ public sealed record SandboxResult(
 
 /// <summary>
 /// Hardened pure-CPU Python 3 verification sandbox executed in an isolated `-I -S` subprocess
-/// with pre-exec static AST auditing, public-only non-module `types.ModuleType` proxies,
-/// `_safe_build_class` metaclass/inheritance guards, `sqlite3 ':memory:'` enforcement,
-/// Linux `RLIMIT_CPU`/`RLIMIT_AS`, REPL last-expression auto-echo, empty temp dir cleanup,
+/// with pre-exec scope-aware static AST auditing, public-only non-module `types.ModuleType` proxies,
+/// `_safe_build_class` metaclass/inheritance/receiver guards, `sqlite3 ':memory:'` enforcement,
+/// bounded output streams, POSIX `RLIMIT_CPU`/`RLIMIT_AS`, Windows Job Object 512 MiB memory +
+/// kill-on-close limits, REPL last-expression auto-echo, empty temp dir cleanup,
 /// and guaranteed process-tree termination on timeout.
 /// </summary>
 public sealed class PythonSandboxRunner
 {
     public const int MaxCodeChars = 20_000;
+    public const long MaxMemoryBytes = 512L * 1024L * 1024L;
     private const int MaxStreamReadChars = 65_536;
 
     // Embedded pure-CPU sandbox runner executed via `python -I -S -c <script>` (code passed via stdin only).
@@ -95,6 +98,158 @@ SAFE_DUNDER_METHODS = frozenset({
     "__truediv__", "__floordiv__", "__mod__",
 })
 
+class _AstAuditor(_ast.NodeVisitor):
+    def __init__(self):
+        self.error = None
+        self._in_class_body = False
+        self._allow_self_private = False
+
+    def _fail(self, msg):
+        if self.error is None:
+            self.error = msg
+
+    def _check_ident(self, name, kind):
+        if name.startswith("__") or name.endswith("__") or name in FORBIDDEN_NAMES:
+            self._fail(f"Blocked {kind} '{name}'.")
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            root = alias.name.split(".")[0]
+            if root not in SAFE_MODULES or alias.name != root:
+                self._fail(f"Blocked import '{alias.name}': only {sorted(SAFE_MODULES)} are permitted.")
+                return
+            if alias.asname:
+                self._check_ident(alias.asname, "import alias")
+                if alias.asname == "self":
+                    self._fail("Blocked rebinding of reserved name 'self'.")
+
+    def visit_ImportFrom(self, node):
+        if node.level and node.level > 0:
+            self._fail("Blocked relative import.")
+            return
+        mod = node.module or ""
+        root = mod.split(".")[0]
+        if root not in SAFE_MODULES or mod != root:
+            self._fail(f"Blocked import from '{mod}': only {sorted(SAFE_MODULES)} are permitted.")
+            return
+        for alias in node.names:
+            if alias.name == "*" or alias.name.startswith("_") or alias.name in FORBIDDEN_NAMES or alias.name in STRIPPED_MODULE_ATTRS:
+                self._fail(f"Blocked imported symbol '{alias.name}'.")
+                return
+            if alias.asname:
+                self._check_ident(alias.asname, "import alias")
+                if alias.asname == "self":
+                    self._fail("Blocked rebinding of reserved name 'self'.")
+
+    def visit_Attribute(self, node):
+        if node.attr.startswith("__") or node.attr.endswith("__"):
+            self._fail(f"Blocked dunder attribute access '.{node.attr}'.")
+            return
+        if node.attr in FORBIDDEN_ATTRS:
+            self._fail(f"Blocked unsafe attribute access '.{node.attr}'.")
+            return
+        if node.attr.startswith("_"):
+            is_scoped_self = (
+                self._allow_self_private
+                and isinstance(node.value, _ast.Name)
+                and node.value.id == "self"
+            )
+            if not is_scoped_self:
+                self._fail(f"Blocked private attribute access '.{node.attr}'.")
+                return
+        self.generic_visit(node)
+
+    def visit_ClassDef(self, node):
+        if node.keywords:
+            self._fail("Blocked class keywords (custom metaclasses are disabled in sandbox).")
+            return
+        self._check_ident(node.name, "class name")
+        if node.name == "self":
+            self._fail("Blocked rebinding of reserved name 'self'.")
+            return
+        for b in node.bases:
+            self.visit(b)
+        for d in node.decorator_list:
+            self.visit(d)
+        prev_in_class = self._in_class_body
+        prev_allow_self = self._allow_self_private
+        self._in_class_body = True
+        self._allow_self_private = False
+        for stmt in node.body:
+            self.visit(stmt)
+        self._in_class_body = prev_in_class
+        self._allow_self_private = prev_allow_self
+
+    def _visit_func(self, node):
+        if (node.name.startswith("__") or node.name.endswith("__")) and node.name not in SAFE_DUNDER_METHODS:
+            self._fail(f"Blocked dunder method definition '{node.name}'.")
+            return
+        if node.name in FORBIDDEN_NAMES:
+            self._fail(f"Blocked function name '{node.name}'.")
+            return
+        if node.name == "self":
+            self._fail("Blocked rebinding of reserved name 'self'.")
+            return
+        is_staticmethod = any(isinstance(d, _ast.Name) and d.id == "staticmethod" for d in node.decorator_list)
+        all_pos = list(node.args.posonlyargs) + list(node.args.args)
+        first_is_self = bool(all_pos) and all_pos[0].arg == "self"
+        for a in all_pos + list(node.args.kwonlyargs):
+            self.visit(a)
+        if node.args.vararg:
+            self.visit(node.args.vararg)
+        if node.args.kwarg:
+            self.visit(node.args.kwarg)
+        for d in node.decorator_list:
+            self.visit(d)
+        for d in node.args.defaults:
+            self.visit(d)
+        for d in node.args.kw_defaults:
+            if d is not None:
+                self.visit(d)
+        if node.returns is not None:
+            self.visit(node.returns)
+        prev_in_class = self._in_class_body
+        prev_allow_self = self._allow_self_private
+        self._in_class_body = False
+        self._allow_self_private = bool(prev_in_class and not is_staticmethod and first_is_self)
+        for stmt in node.body:
+            self.visit(stmt)
+        self._in_class_body = prev_in_class
+        self._allow_self_private = prev_allow_self
+
+    def visit_FunctionDef(self, node):
+        self._visit_func(node)
+
+    def visit_AsyncFunctionDef(self, node):
+        self._visit_func(node)
+
+    def visit_Lambda(self, node):
+        prev_in_class = self._in_class_body
+        prev_allow_self = self._allow_self_private
+        self._in_class_body = False
+        self._allow_self_private = False
+        self.generic_visit(node)
+        self._in_class_body = prev_in_class
+        self._allow_self_private = prev_allow_self
+
+    def visit_arg(self, node):
+        self._check_ident(node.arg, "parameter name")
+        if node.annotation is not None:
+            self.visit(node.annotation)
+
+    def visit_ExceptHandler(self, node):
+        if node.name == "self":
+            self._fail("Blocked rebinding of reserved name 'self'.")
+            return
+        if node.name:
+            self._check_ident(node.name, "exception handler name")
+        self.generic_visit(node)
+
+    def visit_Name(self, node):
+        self._check_ident(node.id, "identifier")
+        if node.id == "self" and isinstance(node.ctx, (_ast.Store, _ast.Del)):
+            self._fail("Blocked rebinding of reserved name 'self'.")
+
 def _audit_ast(code_str):
     if not isinstance(code_str, str) or not code_str.strip():
         return None, "Empty code payload."
@@ -105,55 +260,21 @@ def _audit_ast(code_str):
     except SyntaxError as exc:
         return None, f"SyntaxError: {exc.msg} (line {exc.lineno})"
 
-    for node in _ast.walk(tree):
-        if isinstance(node, _ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".")[0]
-                if root not in SAFE_MODULES or alias.name != root:
-                    return None, f"Blocked import '{alias.name}': only {sorted(SAFE_MODULES)} are permitted."
-                if alias.asname and (alias.asname.startswith("__") or alias.asname.endswith("__") or alias.asname in FORBIDDEN_NAMES):
-                    return None, f"Blocked import alias '{alias.asname}'."
-        elif isinstance(node, _ast.ImportFrom):
-            if node.level and node.level > 0:
-                return None, "Blocked relative import."
-            mod = node.module or ""
-            root = mod.split(".")[0]
-            if root not in SAFE_MODULES or mod != root:
-                return None, f"Blocked import from '{mod}': only {sorted(SAFE_MODULES)} are permitted."
-            for alias in node.names:
-                if alias.name == "*" or alias.name.startswith("_") or alias.name in FORBIDDEN_NAMES or alias.name in STRIPPED_MODULE_ATTRS:
-                    return None, f"Blocked imported symbol '{alias.name}'."
-                if alias.asname and (alias.asname.startswith("__") or alias.asname.endswith("__") or alias.asname in FORBIDDEN_NAMES):
-                    return None, f"Blocked import alias '{alias.asname}'."
-        elif isinstance(node, _ast.Attribute):
-            if node.attr.startswith("__") or node.attr.endswith("__"):
-                return None, f"Blocked dunder attribute access '.{node.attr}'."
-            if node.attr in FORBIDDEN_ATTRS:
-                return None, f"Blocked unsafe attribute access '.{node.attr}'."
-            if node.attr.startswith("_") and not (isinstance(node.value, _ast.Name) and node.value.id == "self"):
-                return None, f"Blocked private attribute access '.{node.attr}' on non-self object."
-        elif isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
-            if (node.name.startswith("__") or node.name.endswith("__")) and node.name not in SAFE_DUNDER_METHODS:
-                return None, f"Blocked dunder method definition '{node.name}'."
-            if node.name in FORBIDDEN_NAMES:
-                return None, f"Blocked function name '{node.name}'."
-        elif isinstance(node, _ast.arg):
-            if node.arg.startswith("__") or node.arg.endswith("__") or node.arg in FORBIDDEN_NAMES:
-                return None, f"Blocked parameter name '{node.arg}'."
-        elif isinstance(node, _ast.ClassDef):
-            if node.keywords:
-                return None, "Blocked class keywords (custom metaclasses are disabled in sandbox)."
-            if node.name.startswith("__") or node.name.endswith("__") or node.name in FORBIDDEN_NAMES:
-                return None, f"Blocked class name '{node.name}'."
-        elif isinstance(node, _ast.Name):
-            if node.id.startswith("__") or node.id.endswith("__"):
-                return None, f"Blocked dunder identifier '{node.id}'."
-            if node.id in FORBIDDEN_NAMES:
-                return None, f"Blocked identifier '{node.id}'."
+    auditor = _AstAuditor()
+    auditor.visit(tree)
+    if auditor.error is not None:
+        return None, auditor.error
     return tree, None
 
 _orig_import = _real_builtins.__import__
 _orig_build_class = _real_builtins.__build_class__
+
+def _guard_user_method(fn):
+    def _wrapped(*args, **kwargs):
+        if not args or getattr(type(args[0]), "__module__", "") != "<verify_python>":
+            raise PermissionError("Sandbox method receiver must be a user-defined sandbox object.")
+        return fn(*args, **kwargs)
+    return _wrapped
 
 def _safe_build_class(func, name, *bases, **kwds):
     if kwds:
@@ -162,7 +283,16 @@ def _safe_build_class(func, name, *bases, **kwds):
         mod_name = getattr(b, "__module__", "")
         if mod_name != "<verify_python>" and b not in (Exception, ValueError, TypeError, RuntimeError):
             raise PermissionError(f"Inheriting from '{b}' is disabled in sandbox.")
-    return _orig_build_class(func, name, *bases)
+    cls = _orig_build_class(func, name, *bases)
+    for attr_name, attr_val in list(cls.__dict__.items()):
+        if isinstance(attr_val, types.FunctionType):
+            setattr(cls, attr_name, _guard_user_method(attr_val))
+        elif isinstance(attr_val, property):
+            fget = _guard_user_method(attr_val.fget) if isinstance(attr_val.fget, types.FunctionType) else attr_val.fget
+            fset = _guard_user_method(attr_val.fset) if isinstance(attr_val.fset, types.FunctionType) else attr_val.fset
+            fdel = _guard_user_method(attr_val.fdel) if isinstance(attr_val.fdel, types.FunctionType) else attr_val.fdel
+            setattr(cls, attr_name, property(fget, fset, fdel, attr_val.__doc__))
+    return cls
 
 _SAFE_SQLITE_READ_PRAGMAS = frozenset({"table_info", "table_xinfo", "index_list", "index_info", "foreign_key_list"})
 
@@ -366,8 +496,31 @@ for _n in _ast.walk(tree):
 
 _audit_armed = _install_audit_hook()
 
-buf_out = io.StringIO()
-buf_err = io.StringIO()
+class _BoundedStringIO(io.StringIO):
+    def __init__(self, cap=16384, hard_limit=262144):
+        super().__init__()
+        self._cap = cap
+        self._hard_limit = hard_limit
+        self._total = 0
+
+    def write(self, s):
+        if not isinstance(s, str):
+            raise TypeError(f"write() argument must be str, not {type(s).__name__}")
+        n = len(s)
+        self._total += n
+        if self._total > self._hard_limit:
+            raise MemoryError(f"Sandbox output exceeded {self._hard_limit:,}-character limit.")
+        cur_len = super().tell()
+        if cur_len < self._cap:
+            super().write(s[:self._cap - cur_len])
+        return n
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+buf_out = _BoundedStringIO(cap=16384, hard_limit=262144)
+buf_err = _BoundedStringIO(cap=4096, hard_limit=65536)
 old_out, old_err = sys.stdout, sys.stderr
 sys.stdout, sys.stderr = buf_out, buf_err
 
@@ -561,6 +714,10 @@ sys.stdout.write(json.dumps({
                     WallMs: Math.Round(sw.Elapsed.TotalMilliseconds, 3));
             }
 
+            using WindowsJobObject? jobObject = OperatingSystem.IsWindows()
+                ? WindowsJobObject.TryCreateAndAssign(proc, MaxMemoryBytes)
+                : null;
+
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(effectiveTimeoutMs);
 
@@ -722,5 +879,121 @@ sys.stdout.write(json.dumps({
         catch
         {
         }
+    }
+
+    private sealed class WindowsJobObject : IDisposable
+    {
+        private const int JobObjectExtendedLimitInformationClass = 9;
+        private const uint JobObjectLimitProcessMemory = 0x00000100;
+        private const uint JobObjectLimitJobMemory = 0x00000200;
+        private const uint JobObjectLimitKillOnJobClose = 0x00002000;
+
+        private IntPtr _handle;
+
+        private WindowsJobObject(IntPtr handle) => _handle = handle;
+
+        public static WindowsJobObject? TryCreateAndAssign(Process process, long maxMemoryBytes)
+        {
+            IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+            if (job == IntPtr.Zero)
+                return null;
+
+            try
+            {
+                var info = new JobObjectExtendedLimitInformation
+                {
+                    BasicLimitInformation = new JobObjectBasicLimitInformation
+                    {
+                        LimitFlags = JobObjectLimitProcessMemory | JobObjectLimitJobMemory | JobObjectLimitKillOnJobClose
+                    },
+                    ProcessMemoryLimit = (UIntPtr)(ulong)maxMemoryBytes,
+                    JobMemoryLimit = (UIntPtr)(ulong)maxMemoryBytes
+                };
+
+                int length = Marshal.SizeOf<JobObjectExtendedLimitInformation>();
+                if (!SetInformationJobObject(job, JobObjectExtendedLimitInformationClass, ref info, (uint)length))
+                {
+                    CloseHandle(job);
+                    return null;
+                }
+
+                if (!AssignProcessToJobObject(job, process.Handle))
+                {
+                    CloseHandle(job);
+                    return null;
+                }
+
+                return new WindowsJobObject(job);
+            }
+            catch
+            {
+                CloseHandle(job);
+                return null;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_handle != IntPtr.Zero)
+            {
+                CloseHandle(_handle);
+                _handle = IntPtr.Zero;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JobObjectBasicLimitInformation
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoCounters
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JobObjectExtendedLimitInformation
+        {
+            public JobObjectBasicLimitInformation BasicLimitInformation;
+            public IoCounters IoCounters;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string? lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetInformationJobObject(
+            IntPtr hJob,
+            int jobObjectInfoClass,
+            ref JobObjectExtendedLimitInformation lpJobObjectInfo,
+            uint cbJobObjectInfoLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
     }
 }
