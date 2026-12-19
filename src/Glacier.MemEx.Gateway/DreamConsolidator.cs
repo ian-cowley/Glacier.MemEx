@@ -322,7 +322,7 @@ public sealed class DreamConsolidator : BackgroundService
                             Content: dto.Content.Trim(),
                             Entities: dto.Entities ?? [],
                             Breadcrumbs: dto.Breadcrumbs ?? ["Engineering"],
-                            Importance: Math.Clamp(dto.Importance ?? 4.0f, 3.5f, 4.5f)));
+                            Importance: dto.Importance is float di && float.IsFinite(di) ? Math.Clamp(di, 3.5f, 4.5f) : 4.0f));
                     }
                     if (results.Count > 0) return results;
                 }

@@ -19,6 +19,8 @@ public sealed class McpEndpointHandler
     public const string DefaultProtocolVersion = "2025-03-26";
     public const string ServerName = "glacier-memex";
     public const string ServerVersion = "1.5.0";
+    public const int MaxRequestBodyBytes = 256 * 1024;
+    public const int MaxBatchSize = 16;
 
     private static readonly HashSet<string> SupportedProtocolVersions = new(StringComparer.Ordinal)
     {
@@ -34,21 +36,77 @@ public sealed class McpEndpointHandler
     };
 
     private readonly SessionArchiveStore _archive;
+    private readonly IReadOnlyCollection<string>? _allowedOrigins;
     private long _totalCalls;
 
     public long TotalCalls => Volatile.Read(ref _totalCalls);
 
     public McpEndpointHandler(SessionArchiveStore archive)
+        : this(archive, allowedOrigins: null)
+    {
+    }
+
+    public McpEndpointHandler(SessionArchiveStore archive, IReadOnlyCollection<string>? allowedOrigins)
     {
         _archive = archive ?? throw new ArgumentNullException(nameof(archive));
+        _allowedOrigins = allowedOrigins;
     }
 
     public async Task HandleHttpPostAsync(HttpContext ctx)
     {
-        string rawBody;
-        using (var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true))
+        // Enforce MCP 2025-03-26 Origin validation & DNS-rebinding Host protection.
+        string? origin = ctx.Request.Headers.Origin.ToString();
+        if (!string.IsNullOrWhiteSpace(origin) &&
+            GatewaySecurityPolicy.ResolveAllowedCorsOrigin(origin, _allowedOrigins) is null)
         {
-            rawBody = await reader.ReadToEndAsync(ctx.RequestAborted).ConfigureAwait(false);
+            ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+            ctx.Response.ContentType = "application/json; charset=utf-8";
+            await ctx.Response.WriteAsync(BuildError(null, -32600, "Forbidden: disallowed Origin header."), Encoding.UTF8, ctx.RequestAborted).ConfigureAwait(false);
+            return;
+        }
+
+        if (ctx.Connection.LocalIpAddress is { } localIp &&
+            GatewaySecurityPolicy.IsLoopbackBind(localIp, listenAnyIp: false))
+        {
+            string reqHost = ctx.Request.Host.Host;
+            if (!string.IsNullOrEmpty(reqHost) && !IsLoopbackHostHeader(reqHost))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                ctx.Response.ContentType = "application/json; charset=utf-8";
+                await ctx.Response.WriteAsync(BuildError(null, -32600, "Forbidden: non-loopback Host header rejected (DNS-rebinding protection)."), Encoding.UTF8, ctx.RequestAborted).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        if (ctx.Request.ContentLength is > MaxRequestBodyBytes)
+        {
+            ctx.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+            ctx.Response.ContentType = "application/json; charset=utf-8";
+            await ctx.Response.WriteAsync(BuildError(null, -32600, $"Payload Too Large: maximum MCP body size is {MaxRequestBodyBytes} bytes."), Encoding.UTF8, ctx.RequestAborted).ConfigureAwait(false);
+            return;
+        }
+
+        string rawBody;
+        using (var ms = new MemoryStream())
+        {
+            byte[] buf = new byte[4096];
+            long totalRead = 0;
+            while (true)
+            {
+                int read = await ctx.Request.Body.ReadAsync(buf.AsMemory(0, buf.Length), ctx.RequestAborted).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+                totalRead += read;
+                if (totalRead > MaxRequestBodyBytes)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+                    ctx.Response.ContentType = "application/json; charset=utf-8";
+                    await ctx.Response.WriteAsync(BuildError(null, -32600, $"Payload Too Large: maximum MCP body size is {MaxRequestBodyBytes} bytes."), Encoding.UTF8, ctx.RequestAborted).ConfigureAwait(false);
+                    return;
+                }
+                ms.Write(buf, 0, read);
+            }
+            rawBody = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
         }
 
         McpHttpResult result = HandlePostJson(rawBody);
@@ -60,6 +118,14 @@ public sealed class McpEndpointHandler
             ctx.Response.ContentType = "application/json; charset=utf-8";
             await ctx.Response.WriteAsync(result.JsonBody, Encoding.UTF8, ctx.RequestAborted).ConfigureAwait(false);
         }
+    }
+
+    private static bool IsLoopbackHostHeader(string host)
+    {
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return System.Net.IPAddress.TryParse(host.Trim('[', ']'), out var ip)
+               && GatewaySecurityPolicy.IsLoopbackBind(ip, listenAnyIp: false);
     }
 
     public async Task HandleHttpGetAsync(HttpContext ctx)
@@ -109,6 +175,12 @@ public sealed class McpEndpointHandler
                 return new McpHttpResult(
                     StatusCodes.Status400BadRequest,
                     BuildError(null, -32600, "Invalid Request: empty JSON-RPC batch."));
+            }
+            if (batch.Count > MaxBatchSize)
+            {
+                return new McpHttpResult(
+                    StatusCodes.Status400BadRequest,
+                    BuildError(null, -32600, $"Invalid Request: JSON-RPC batch exceeds maximum size of {MaxBatchSize}."));
             }
 
             var responses = new JsonArray();
