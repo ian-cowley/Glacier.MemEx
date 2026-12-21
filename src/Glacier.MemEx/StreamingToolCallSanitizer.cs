@@ -9,7 +9,7 @@ using System.Text.RegularExpressions;
 /// <summary>
 /// Streaming Qwen4/Qwen3 <c>&lt;tool_call&gt;</c> XML filter/parser, <c>&lt;think&gt;</c> reasoning
 /// stripper, and RFC 8259 UTF-16 surrogate-pair JSON sanitizer matching
-/// <c>Glacier.Strix/src/strix_server.cpp</c>.
+/// <c>Glacier.Engine/src/strix_server.cpp</c>.
 /// </summary>
 public static partial class StreamingToolCallSanitizer
 {
@@ -195,7 +195,7 @@ public static partial class StreamingToolCallSanitizer
 
     /// <summary>
     /// Returns the length of the longest suffix of <paramref name="buffer"/> that is a proper prefix of <paramref name="tag"/>.
-    /// Matches <c>partial_tag_suffix_len</c> in <c>Glacier.Strix/src/strix_server.cpp</c>.
+    /// Matches <c>partial_tag_suffix_len</c> in <c>Glacier.Engine/src/strix_server.cpp</c>.
     /// </summary>
     public static int PartialTagSuffixLen(string buffer, string tag)
     {

@@ -49,7 +49,7 @@ public sealed class InfiniteHorizonGatewayTests : IDisposable
             return Task.FromResult(new RecallPayload(ctx, [$"mem-{call}"], ["archive", "mcp"], 32));
         }
 
-        const string systemPrompt = "You are OpenCode on Glacier.Strix. Follow AGENTS.md strictly.";
+        const string systemPrompt = "You are OpenCode on Glacier.Engine. Follow AGENTS.md strictly.";
         DateTimeOffset t0 = new(2026, 12, 7, 20, 0, 0, TimeSpan.Zero);
 
         // Epoch 1 Turn 1

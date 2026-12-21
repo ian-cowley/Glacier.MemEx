@@ -63,7 +63,7 @@ dotnet run --project src/Glacier.MemEx.Gateway/Glacier.MemEx.Gateway.csproj -c R
 
 - **Four-Signal Ranking & Knapsack Packing:** Combine ACT-R recency, 1-bit + FP32 cosine similarity, CSR Personalized PageRank, and `BaseImportance`, then pack breadcrumbs cleanly under `maxTokens` (`0.413 ms/query` over 120 traces).
 - **Automatic NPU or Offline Embeddings:** Probe local AMD XDNA 2 NPU sidecars when `EnableNpuEmbeddings = true`, or run air-gapped with `FastHashEmbeddingModel`.
-- **Prefix-Preserving Gateway (`Glacier.MemEx.Gateway`):** Freeze Turn-1 recall per `SHA256(system + first_user)` session (`98.88%` prefix cache hits with OpenCode + `Glacier.Strix`), suppress low-utility or off-domain memories, run idle `DreamConsolidator` cycles, and expose lossless `POST /mcp` session archives (`search_history`, `get_turn`, `get_session_summary`, `list_sessions`).
+- **Prefix-Preserving Gateway (`Glacier.MemEx.Gateway`):** Freeze Turn-1 recall per `SHA256(system + first_user)` session (`98.88%` prefix cache hits with OpenCode + `Glacier.Engine`), suppress low-utility or off-domain memories, run idle `DreamConsolidator` cycles, and expose lossless `POST /mcp` session archives (`search_history`, `get_turn`, `get_session_summary`, `list_sessions`).
 - **Pattern B+ Symbolic Verification (`--enable-symbolic-verifier`):** Verify symbolic/CSP/SQL turns inside an isolated 4-layer `python -I -S` sandbox while keeping `100.0%` of Turn-1 KV tokens cached (`43/44` = `97.73%` accuracy vs `39/44` baseline on EVO-X1 `Qwen4-35B-A3B`, `0/44` regressions).
 
 ## Go Deeper
@@ -82,7 +82,7 @@ dotnet run --project src/Glacier.MemEx.Gateway/Glacier.MemEx.Gateway.csproj -c R
 - [Glacier.Agent](https://github.com/ian-cowley/Glacier.Agent) — Autonomous tool loops and swarms consuming `MemExEngine`
 - [Glacier.Cli](https://github.com/ian-cowley/Glacier.Cli) — `glacier agent` and `glacier serve` wired to `MemExEngine` and `/v1/sleep/*`
 - [Glacier.Bundle](https://github.com/ian-cowley/Glacier.Bundle) — `ITokenEstimator` and `TokenBudget` interfaces shared with `KnapsackPromptPacker`
-- [Glacier.Strix](https://github.com/ian-cowley/Glacier.Strix) — AMD Strix Point inference server paired with `Glacier.MemEx.Gateway`
+- [Glacier.Engine](https://github.com/ian-cowley/Glacier.Engine) — AMD Strix Point inference server paired with `Glacier.MemEx.Gateway`
 
 ## Credits & Support
 
