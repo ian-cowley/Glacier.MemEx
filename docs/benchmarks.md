@@ -49,7 +49,7 @@ Measured in `Release` (`net10.0`, `.NET 10.0.15`) on the reference workstation a
 
 ## Live EVO-X1 Pattern B+ Proof Scorecard (`Qwen4-35B-A3B UD-Q4_K_XL`)
 
-Evaluated against live `Glacier.Strix` `strix-serve` (`Qwen4-35B-A3B UD-Q4_K_XL` on GMKtec EVO-X1 64 GB UMA, `effort="off"`, `tools=[]` on every call) across the 44-item 6-axis limits suite plus 2 V3 symbolic failure tasks:
+Evaluated against live `Glacier.Engine` `strix-serve` (`Qwen4-35B-A3B UD-Q4_K_XL` on GMKtec EVO-X1 64 GB UMA, `effort="off"`, `tools=[]` on every call) across the 44-item 6-axis limits suite plus 2 V3 symbolic failure tasks:
 
 | Metric | Unverified Baseline | Always-On `# Tools` v2 | **Pattern B+ v2 (`Glacier.MemEx.Gateway`)** |
 | :--- | :---: | :---: | :---: |

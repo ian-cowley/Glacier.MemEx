@@ -93,7 +93,7 @@ Static helper in `Glacier.MemEx` for normalizing streamed LLM output before epis
 
 ### `Glacier.MemEx.Gateway` (`MemExStore`, `SseResponseTee`, `DreamConsolidator`)
 
-Run `src/Glacier.MemEx.Gateway` as an OpenAI-compatible HTTP proxy in front of an upstream LLM server (such as `Glacier.Strix` `strix-serve` or `llama-server`) to add persistent episodic memory and idle Sleep Consolidation without client-side changes:
+Run `src/Glacier.MemEx.Gateway` as an OpenAI-compatible HTTP proxy in front of an upstream LLM server (such as `Glacier.Engine` `strix-serve` or `llama-server`) to add persistent episodic memory and idle Sleep Consolidation without client-side changes:
 
 ```bash
 dotnet run --project src/Glacier.MemEx.Gateway/Glacier.MemEx.Gateway.csproj -c Release -- \
