@@ -2,6 +2,11 @@
 
 All notable changes to `Glacier.MemEx` are documented here.
 
+## [1.6.3] - 2026-12-21
+
+- Updated `Glacier.Strix` references to `Glacier.Engine` in `README.md`, `docs/benchmarks.md`, `docs/manual.md`, `StreamingToolCallSanitizer.cs`, and `InfiniteHorizonGatewayTests.cs`.
+- Aligned `Glacier.Inference` (`1.13.1` -> `1.16.0`) and `Glacier.Vector` (`2.0.0` -> `2.1.0`) package dependencies.
+
 ## [1.6.2] - 2026-12-15
 
 - Aligned `Glacier.Vector` (`2.0.0`) package dependency.
