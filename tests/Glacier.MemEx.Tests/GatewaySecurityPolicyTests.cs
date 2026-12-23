@@ -25,7 +25,7 @@ public sealed class GatewaySecurityPolicyTests
     [InlineData("0.0.0.0", true)]
     [InlineData("*", true)]
     [InlineData("::", true)]
-    [InlineData("192.168.1.50", false)]
+    [InlineData("192.0.2.50", false)]
     public void NonLoopbackBind_RequiresApiKeyOrExplicitOverride(string host, bool expectAnyIp)
     {
         Assert.True(GatewaySecurityPolicy.TryResolveBindAddress(host, out IPAddress? addr, out bool anyIp, out string? err));
