@@ -13,8 +13,9 @@
     
     <!-- Package Metadata -->
     <PackageId>Glacier.MemEx</PackageId>
-    <Version>1.6.3</Version>
-    <PackageReleaseNotes>v1.6.3: Updated Glacier.Strix references to Glacier.Engine; aligned Glacier.Inference 1.16.0 and Glacier.Vector 2.1.0 dependencies.
+    <Version>1.7.0</Version>
+    <PackageReleaseNotes>v1.7.0: Added MemoryStorageTier (ExactFact / ConventionLora) and MemoryTierRouter for Pillar 26 exact-retrieval vs LoRA consolidation routing.
+v1.6.3: Updated Glacier.Strix references to Glacier.Engine; aligned Glacier.Inference 1.16.0 and Glacier.Vector 2.1.0 dependencies.
 v1.6.2: Aligned Glacier.Vector 2.0.0 dependency.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier Software</Company>
