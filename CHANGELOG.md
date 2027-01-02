@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.MemEx` are documented here.
 
+## [1.7.0] - 2026-12-30
+
+- Added `MemoryStorageTier` (`ExactFact` / `ConventionLora`) and `MemoryTierRouter` for Pillar 26 exact-retrieval vs LoRA consolidation routing (`PR #27`).
+
 ## [1.6.3] - 2026-12-21
 
 - Updated `Glacier.Strix` references to `Glacier.Engine` in `README.md`, `docs/benchmarks.md`, `docs/manual.md`, `StreamingToolCallSanitizer.cs`, and `InfiniteHorizonGatewayTests.cs`.
